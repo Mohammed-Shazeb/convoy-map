@@ -1,0 +1,33 @@
+.form-page-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.back-chip {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  border: 1px solid hsl(var(--border));
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  transition: transform 180ms ease, border-color 180ms ease;
+}
+
+.back-chip:hover {
+  transform: translateY(-1px);
+  border-color: hsl(var(--primary) / 0.3);
+}
+
+.form-card {
+  padding: 18px;
+}
+
+.row-field {
+  flex: 1;
+}
