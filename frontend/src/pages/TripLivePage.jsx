@@ -123,6 +123,9 @@ function TripLivePage() {
   const [flyTarget, setFlyTarget] = useState(null);
   const [mapTheme, setMapTheme] = useState('dark'); // 'dark' or 'light'
   const [osrmRouteCoords, setOsrmRouteCoords] = useState([]);
+  const [routeCenter, setRouteCenter] = useState(null);
+  const [currentCoords, setCurrentCoords] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const socketRef = useRef(null);
   const lastLocationSentAtRef = useRef(0);
 
@@ -190,6 +193,34 @@ function TripLivePage() {
   }, [state.destinationCoordinates]);
 
   useEffect(() => {
+    if (!navigator.geolocation) return;
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const coords = [position.coords.latitude, position.coords.longitude];
+        setCurrentCoords(coords);
+        setFlyTarget({ lat: coords[0], lng: coords[1] });
+      },
+      () => {
+        // Ignore: map falls back to route/source/member coordinates.
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 10000,
+        maximumAge: 10000,
+      }
+    );
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 10000);
+
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
     let mounted = true;
 
     const fetchOsrmRoute = async () => {
@@ -214,6 +245,10 @@ function TripLivePage() {
             .filter(([lat, lng]) => validateCoordinates(lat, lng));
 
           setOsrmRouteCoords(latLngCoords.length >= 2 ? latLngCoords : []);
+          if (latLngCoords.length >= 2) {
+            const mid = latLngCoords[Math.floor(latLngCoords.length / 2)];
+            setRouteCenter(mid);
+          }
           return;
         }
 
@@ -242,7 +277,14 @@ function TripLivePage() {
 
         if (!mounted) return;
         setParticipants(participantsRes.participants || []);
-        setLiveLocations(locationsRes.locations || []);
+        const uniqueLocations = Object.values(
+          (locationsRes.locations || []).reduce((acc, entry) => {
+            const key = String(entry.userId);
+            acc[key] = { ...(acc[key] || {}), ...entry };
+            return acc;
+          }, {})
+        );
+        setLiveLocations(uniqueLocations);
       } catch (fetchError) {
         if (!mounted) return;
         setError(fetchError.message);
@@ -336,6 +378,19 @@ function TripLivePage() {
     });
   };
 
+  // Mark stale locations offline if no update in ~25s
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setLiveLocations((prev) => prev.map((entry) => {
+        const last = entry.lastLocationUpdate ? new Date(entry.lastLocationUpdate) : null;
+        const online = last ? Date.now() - last.getTime() <= 25000 : true;
+        return { ...entry, online };
+      }));
+    }, 10000);
+
+    return () => clearInterval(timer);
+  }, []);
+
   useEffect(() => {
     const socket = createSocket();
     socketRef.current = socket;
@@ -344,7 +399,11 @@ function TripLivePage() {
     // Performance: Throttle updates to 5-second intervals, batch rapid updates
     socket.on('receive-location', (payload) => {
       const now = Date.now();
-      pendingUpdatesRef.current.set(String(payload.userId), payload);
+      pendingUpdatesRef.current.set(String(payload.userId), {
+        ...payload,
+        online: true,
+        lastLocationUpdate: payload.timestamp || new Date().toISOString(),
+      });
 
       // If enough time has passed, process updates immediately
       if (now - lastUpdateTimeRef.current >= 5000) {
@@ -422,47 +481,83 @@ function TripLivePage() {
   }, [state.userId, tripId]);
 
   const members = useMemo(() => {
-    const ids = new Set([
-      ...participants.map((participant) => String(participant.userId)),
-      ...liveLocations.map((entry) => String(entry.userId)),
-    ]);
+    const memberById = new Map();
 
-    return Array.from(ids).map((id, index) => {
-      const participant = participants.find((entry) => String(entry.userId) === id);
-      const locationData = liveLocations.find((entry) => String(entry.userId) === id);
-      const coords = normalizeLocation(locationData);
-      const vehicle = participant?.vehicle || locationData?.vehicle || null;
-
-      return {
+    participants.forEach((participant) => {
+      const id = String(participant.userId);
+      memberById.set(id, {
         userId: id,
-        username: participant?.username || locationData?.username || `Member ${index + 1}`,
-        vehicle,
-        isHost: Boolean(participant?.isHost || locationData?.isHost),
-        speed: locationData?.speed ?? 0,
-        coords,
-        color: MEMBER_COLORS[index % MEMBER_COLORS.length],
+        username: participant.username,
+        vehicle: participant.vehicle || null,
+        isHost: Boolean(participant.isHost),
+        speed: 0,
+        coords: null,
+        color: null,
+        isYou: state.userId && String(state.userId) === id,
+        isOnline: true,
+        lastLocationUpdate: null,
+      });
+    });
+
+    liveLocations.forEach((locationData) => {
+      const id = String(locationData.userId);
+      const base = memberById.get(id) || {
+        userId: id,
+        username: locationData.username || `Member ${memberById.size + 1}`,
+        vehicle: locationData.vehicle || null,
+        isHost: Boolean(locationData.isHost),
         isYou: state.userId && String(state.userId) === id,
       };
+
+      const coords = normalizeLocation(locationData);
+      const lastUpdate = locationData.lastLocationUpdate ? new Date(locationData.lastLocationUpdate) : null;
+      const onlineFromServer = typeof locationData.online === 'boolean' ? locationData.online : null;
+      const onlineByTimestamp = lastUpdate ? nowMs - lastUpdate.getTime() <= 25000 : true;
+
+      memberById.set(id, {
+        ...base,
+        vehicle: base.vehicle || locationData.vehicle || null,
+        speed: locationData.speed ?? base.speed ?? 0,
+        coords,
+        color: base.color,
+        isOnline: onlineFromServer ?? onlineByTimestamp,
+        lastLocationUpdate: locationData.lastLocationUpdate || null,
+      });
     });
-  }, [participants, liveLocations, state.userId]);
+
+    const entries = Array.from(memberById.values());
+
+    return entries.map((member, index) => ({
+      ...member,
+      color: member.color || MEMBER_COLORS[index % MEMBER_COLORS.length],
+    }));
+  }, [participants, liveLocations, state.userId, nowMs]);
 
   const me = useMemo(() => members.find((member) => member.isYou) || members[0] || null, [members]);
 
   const mapCenter = useMemo(() => {
-    if (me?.coords) {
-      return me.coords;
-    }
-
+    // Priority 1: Current user's location (highest priority)
+    if (currentCoords) return currentCoords;
+    // Priority 2: My location from other members
+    if (me?.coords) return me.coords;
+    // Priority 3: Center of route if available
+    if (routeCenter) return routeCenter;
+    // Priority 4: Center between source and destination
     if (finalSourceCoords && finalDestinationCoords) {
       return [
         (finalSourceCoords[0] + finalDestinationCoords[0]) / 2,
         (finalSourceCoords[1] + finalDestinationCoords[1]) / 2,
       ];
     }
-
+    // Priority 5: Source or destination if one exists
+    if (finalSourceCoords) return finalSourceCoords;
+    if (finalDestinationCoords) return finalDestinationCoords;
+    // Priority 6: First member's known location
     const firstKnown = members.find((member) => member.coords)?.coords;
-    return finalSourceCoords || finalDestinationCoords || firstKnown || DEFAULT_CENTER;
-  }, [me, members, finalSourceCoords, finalDestinationCoords]);
+    if (firstKnown) return firstKnown;
+    // Fallback: Mumbai (should rarely reach here now)
+    return DEFAULT_CENTER;
+  }, [me, members, finalSourceCoords, finalDestinationCoords, routeCenter, currentCoords]);
 
   const routeCoords = useMemo(() => {
     if (osrmRouteCoords.length >= 2) {
@@ -642,11 +737,12 @@ function TripLivePage() {
           const hasLiveCoords = !member.isPlaceholder;
           const offset = hasLiveCoords ? getMarkerOffset(member.userId) : [0, 0];
           const displayCoords = [member.markerCoords[0] + offset[0], member.markerCoords[1] + offset[1]];
+          const markerColor = member.isOnline ? member.color : '#9ca3af';
           return (
             <Marker
               key={member.userId}
               position={displayCoords}
-              icon={createVehicleIcon(member.color, member.username)}
+              icon={createVehicleIcon(markerColor, member.username)}
             >
               <Popup>
                 <span className="trip-page__popup-name">{member.username}</span>
@@ -655,6 +751,7 @@ function TripLivePage() {
                 {' '}
                 {member.vehicle?.type || 'vehicle'}
                 {member.isPlaceholder ? ' (waiting for live GPS)' : ''}
+                {!member.isOnline ? ' • offline' : ''}
               </Popup>
             </Marker>
           );
@@ -748,7 +845,7 @@ function TripLivePage() {
             <div className="trip-page__members">
               {members.map((member, index) => {
                 const distance = me?.coords && member.coords ? haversineKm(me.coords, member.coords) : null;
-                const distanceLabel = member.isYou ? 'You' : distance === null ? 'Live' : `${distance} km`;
+                const distanceLabel = member.isYou ? 'You' : distance === null ? (member.isOnline ? 'Live' : 'Offline') : `${distance} km`;
                 const canCenterMember = Array.isArray(member.coords) && member.coords.length === 2;
 
                 return (
@@ -786,7 +883,7 @@ function TripLivePage() {
                     <div className="trip-page__member-distance">
                       <p className="trip-page__member-distance-value">{distanceLabel}</p>
                       <p className="trip-page__member-distance-subtext">
-                        {member.isYou ? `${member.speed ?? 0} km/h` : 'away'}
+                        {member.isYou ? `${member.speed ?? 0} km/h` : member.isOnline ? 'away' : 'stale'}
                       </p>
                     </div>
 

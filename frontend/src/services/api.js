@@ -1,9 +1,15 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:9080/api';
 
+function getAuthToken() {
+  return localStorage.getItem('convoy_google_credential') || '';
+}
+
 async function request(path, options = {}) {
+  const token = getAuthToken();
   const response = await fetch(`${API_BASE}${path}`, {
     headers: {
       'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
     },
     ...options,
@@ -20,6 +26,13 @@ async function request(path, options = {}) {
 
 export function createTrip(payload) {
   return request('/trips/create', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function googleLogin(payload) {
+  return request('/auth/google', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -64,6 +77,10 @@ export function updateLocation(tripId, payload) {
 
 export function searchLocations(query) {
   return request(`/suggest?q=${encodeURIComponent(query)}`);
+}
+
+export function reverseGeocode(lat, lon) {
+  return request(`/reverse-geocode?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
 }
 
 export function getRoute(from, to) {

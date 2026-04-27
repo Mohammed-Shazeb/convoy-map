@@ -20,6 +20,15 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  authProvider: {
+    type: String,
+    default: null,
+  },
+  authSub: {
+    type: String,
+    default: null,
+    index: true,
+  },
   location: {
     lat: { type: Number, default: null },
     lng: { type: Number, default: null },
@@ -37,6 +46,17 @@ const userSchema = new mongoose.Schema({
     default: null,
   },
 },{timestamps: true});
+
+// Compound index for finding users in a trip
+userSchema.index({ tripId: 1, username: 1 });
+// Index for finding users by trip
+userSchema.index({ tripId: 1 });
+// Index for tracking online status
+userSchema.index({ lastLocationUpdate: 1 });
+// Index for auth lookup
+userSchema.index({ authProvider: 1, authSub: 1 });
+// Compound index for duplicate prevention
+userSchema.index({ tripId: 1, authSub: 1 }, { sparse: true });
 
 const User = mongoose.model("User", userSchema);
 export default User;

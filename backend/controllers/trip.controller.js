@@ -2,16 +2,74 @@ import Trip from '../models/trip.model.js';
 import User from '../models/user.model.js';
 import Vehicle from '../models/vehicle.model.js';
 import generateRoomCode from '../utils/generateRoomCode.js';
+import { getRedisClient } from '../utils/redisClient.js';
+import { sanitizeUsername, sanitizeVehicleName, sanitizeLocation } from '../utils/validation.js';
+import { logger } from '../utils/logger.js';
+
+const redis = getRedisClient();
+
+const cacheKeys = {
+    locations: (tripId) => `trip:${tripId}:locations`,
+    participants: (tripId) => `trip:${tripId}:participants`,
+};
+
+async function broadcastParticipants(tripId, req) {
+    const io = req.app?.get('io');
+    if (!io) return;
+
+    const users = await User.find({ tripId })
+        .populate('vehicleId')
+        .select('username isHost vehicleId lastLocationUpdate');
+
+    const payload = {
+        tripId,
+        count: users.length,
+        participants: users.map((user) => ({
+            userId: user._id,
+            username: user.username,
+            isHost: user.isHost,
+            vehicle: user.vehicleId
+                ? {
+                    id: user.vehicleId._id,
+                    vehicleName: user.vehicleId.vehicleName,
+                    type: user.vehicleId.type,
+                }
+                : null,
+        })),
+    };
+
+    io.to(String(tripId)).emit('participants-updated', payload);
+}
+
+async function clearTripCaches(tripId) {
+    if (!redis) return;
+    try {
+        await redis.del(cacheKeys.locations(tripId), cacheKeys.participants(tripId));
+    } catch (err) {
+        logger.warn('Redis clear failed', { error: err.message, tripId });
+    }
+}
 
 export const createTrip = async (req, res) => {
     try {
         const { username, source, destination, tripMode, vehicleName, vehicleType } = req.body;
+        
+        // Sanitize inputs
+        const sanitizedUsername = sanitizeUsername(username);
+        const sanitizedSource = sanitizeLocation(source);
+        const sanitizedDestination = sanitizeLocation(destination);
+        const sanitizedVehicleName = sanitizeVehicleName(vehicleName);
         const normalizedTripMode = typeof tripMode === 'string' ? tripMode.toLowerCase() : tripMode;
         const normalizedVehicleType = typeof vehicleType === 'string' ? vehicleType.toLowerCase() : vehicleType;
 
-        if (!username || !source || !destination || !normalizedTripMode || !vehicleName || !normalizedVehicleType) {
+        if (!sanitizedUsername || !sanitizedSource || !sanitizedDestination || !normalizedTripMode || !sanitizedVehicleName || !normalizedVehicleType) {
+            logger.warn('Invalid trip creation input', { 
+                username: !sanitizedUsername, 
+                source: !sanitizedSource, 
+                destination: !sanitizedDestination 
+            });
             return res.status(400).json({
-                message: 'username, source, destination, tripMode, vehicleName and vehicleType are required',
+                message: 'Invalid input: username, source, destination, tripMode, vehicleName and vehicleType are required and must be valid',
             });
         }
 
@@ -19,23 +77,40 @@ export const createTrip = async (req, res) => {
             return res.status(400).json({ message: "tripMode must be either 'solo' or 'group'" });
         }
 
+        // Enhanced trip code generation with retry logic for unique constraint
         let tripCode;
         let isUnique = false;
-        while (!isUnique) {
+        let attempts = 0;
+        const maxAttempts = 5;
+        
+        while (!isUnique && attempts < maxAttempts) {
             tripCode = generateRoomCode();
-            const existing = await Trip.findOne({ tripCode, status: 'active' });
-            if (!existing) isUnique = true;
+            try {
+                const existing = await Trip.findOne({ tripCode });
+                if (!existing) isUnique = true;
+            } catch (err) {
+                logger.warn('Trip code lookup failed', { error: err.message, attempt: attempts });
+                attempts++;
+            }
+            attempts++;
+        }
+        
+        if (!isUnique) {
+            logger.error('Failed to generate unique trip code', { attempts: maxAttempts });
+            return res.status(500).json({ message: 'Failed to create trip code. Please try again.' });
         }
 
         const host = await User.create({
-            username,
+            username: sanitizedUsername,
             isHost: true,
+            authProvider: 'google',
+            authSub: req.authUser?.googleId || null,
         });
 
         const newTrip = await Trip.create({
             tripCode,
-            source,
-            destination,
+            source: sanitizedSource,
+            destination: sanitizedDestination,
             status: 'active',
             hostId: host._id,
             tripMode: normalizedTripMode,
@@ -45,13 +120,20 @@ export const createTrip = async (req, res) => {
 
         const vehicleData = await Vehicle.create({
             tripId: newTrip._id,
-            vehicleName,
+            vehicleName: sanitizedVehicleName,
             type: normalizedVehicleType,
         });
 
         host.tripId = newTrip._id;
         host.vehicleId = vehicleData._id;
         await host.save();
+
+        await clearTripCaches(newTrip._id);
+        broadcastParticipants(newTrip._id, req).catch((err) => {
+            logger.warn('Failed to broadcast participants', { error: err.message });
+        });
+
+        logger.info('Trip created', { tripId: newTrip._id, tripMode: normalizedTripMode, hostId: host._id });
 
         const baseResponse = {
             tripId: newTrip._id,
@@ -78,21 +160,26 @@ export const createTrip = async (req, res) => {
             hasStarted: true,
         });
     } catch (error) {
+        logger.error('Error creating trip', { error: error.message });
         return res.status(500).json({ message: 'Error creating trip', error: error.message });
     }
-    };
+};
 
-    export const joinTrip = async (req, res) => {
+export const joinTrip = async (req, res) => {
     try {
         const { username, tripCode, vehicleName, vehicleType } = req.body;
-        const normalizedUsername = typeof username === 'string' ? username.trim() : username;
+        
+        // Sanitize inputs
+        const sanitizedUsername = sanitizeUsername(username);
+        const sanitizedVehicleName = sanitizeVehicleName(vehicleName);
         const normalizedVehicleType = typeof vehicleType === 'string' ? vehicleType.toLowerCase() : vehicleType;
 
-        if (!normalizedUsername || !tripCode || !vehicleName || !normalizedVehicleType) {
-            return res.status(400).json({ message: 'username, tripCode, vehicleName and vehicleType are required' });
+        if (!sanitizedUsername || !tripCode || !sanitizedVehicleName || !normalizedVehicleType) {
+            logger.warn('Invalid trip join input', { tripCode: !!tripCode });
+            return res.status(400).json({ message: 'Invalid input: username, tripCode, vehicleName and vehicleType are required and must be valid' });
         }
 
-        const trip = await Trip.findOne({ tripCode, status: 'active' });
+        const trip = await Trip.findOne({ tripCode: tripCode.toUpperCase(), status: 'active' });
         if (!trip) {
             return res.status(404).json({ message: 'Invalid or inactive Trip Code' });
         }
@@ -101,25 +188,28 @@ export const createTrip = async (req, res) => {
             return res.status(400).json({ message: 'This is a solo trip and cannot be joined' });
         }
 
-        const existingUser = await User.findOne({
+        // Prevent duplicate joins using authSub (Google ID) as unique identifier
+        const existingUserByAuth = await User.findOne({
             tripId: trip._id,
-            username: { $regex: `^${normalizedUsername}$`, $options: 'i' },
+            authSub: req.authUser?.googleId || null,
         }).populate('vehicleId');
 
-        if (existingUser) {
+        if (existingUserByAuth && req.authUser?.googleId) {
+            logger.info('User already joined trip', { userId: existingUserByAuth._id, tripId: trip._id });
+            await clearTripCaches(trip._id);
             return res.status(200).json({
                 tripId: trip._id,
-                userId: existingUser._id,
+                userId: existingUserByAuth._id,
                 source: trip.source,
                 destination: trip.destination,
                 tripMode: trip.tripMode,
                 tripCode: trip.tripCode,
                 hasStarted: Boolean(trip.hasStarted),
-                vehicle: existingUser.vehicleId
+                vehicle: existingUserByAuth.vehicleId
                     ? {
-                        id: existingUser.vehicleId._id,
-                        vehicleName: existingUser.vehicleId.vehicleName,
-                        type: existingUser.vehicleId.type,
+                        id: existingUserByAuth.vehicleId._id,
+                        vehicleName: existingUserByAuth.vehicleId.vehicleName,
+                        type: existingUserByAuth.vehicleId.type,
                     }
                     : null,
                 alreadyJoined: true,
@@ -127,19 +217,28 @@ export const createTrip = async (req, res) => {
         }
 
         const newUser = await User.create({
-            username: normalizedUsername,
+            username: sanitizedUsername,
             tripId: trip._id,
             isHost: false,
+            authProvider: 'google',
+            authSub: req.authUser?.googleId || null,
         });
 
         const vehicleData = await Vehicle.create({
             tripId: trip._id,
-            vehicleName,
+            vehicleName: sanitizedVehicleName,
             type: normalizedVehicleType,
         });
 
         newUser.vehicleId = vehicleData._id;
         await newUser.save();
+
+        await clearTripCaches(trip._id);
+        broadcastParticipants(trip._id, req).catch((err) => {
+            logger.warn('Failed to broadcast participants', { error: err.message });
+        });
+
+        logger.info('User joined trip', { userId: newUser._id, tripId: trip._id });
 
         return res.status(200).json({
             tripId: trip._id,
@@ -157,9 +256,10 @@ export const createTrip = async (req, res) => {
             alreadyJoined: false,
         });
     } catch (error) {
+        logger.error('Error joining trip', { error: error.message });
         return res.status(500).json({ message: 'Error joining trip', error: error.message });
     }
-    };
+};
 
 export const getTripByCode = async (req, res) => {
     try {
@@ -234,6 +334,17 @@ export const startTrip = async (req, res) => {
             await trip.save();
         }
 
+        await clearTripCaches(trip._id);
+
+        const io = req.app?.get('io');
+        if (io) {
+            io.to(String(trip._id)).emit('trip-started', {
+                tripId: trip._id,
+                hasStarted: true,
+                startedAt: trip.startedAt,
+            });
+        }
+
         return res.status(200).json({
             message: 'Trip started',
             tripId: trip._id,
@@ -241,6 +352,59 @@ export const startTrip = async (req, res) => {
             startedAt: trip.startedAt,
         });
     } catch (error) {
+        logger.error('Error starting trip', { error: error.message, tripId: req.params.tripId });
         return res.status(500).json({ message: 'Error starting trip', error: error.message });
+    }
+};
+
+export const endTrip = async (req, res) => {
+    try {
+        const { tripId } = req.params;
+        const { userId } = req.body;
+
+        if (!userId) {
+            return res.status(400).json({ message: 'userId is required' });
+        }
+
+        const trip = await Trip.findById(tripId);
+        if (!trip) {
+            return res.status(404).json({ message: 'Trip not found' });
+        }
+
+        if (trip.status !== 'active') {
+            return res.status(400).json({ message: 'Trip is not active' });
+        }
+
+        if (String(trip.hostId) !== String(userId)) {
+            return res.status(403).json({ message: 'Only host can end trip' });
+        }
+
+        // Mark trip as completed
+        trip.status = 'completed';
+        trip.completedAt = new Date();
+        await trip.save();
+
+        await clearTripCaches(trip._id);
+
+        const io = req.app?.get('io');
+        if (io) {
+            io.to(String(trip._id)).emit('trip-ended', {
+                tripId: trip._id,
+                status: 'completed',
+                completedAt: trip.completedAt,
+            });
+        }
+
+        logger.info('Trip ended', { tripId: trip._id, hostId: userId, duration: trip.completedAt - trip.startedAt });
+
+        return res.status(200).json({
+            message: 'Trip ended successfully',
+            tripId: trip._id,
+            status: 'completed',
+            completedAt: trip.completedAt,
+        });
+    } catch (error) {
+        logger.error('Error ending trip', { error: error.message, tripId: req.params.tripId });
+        return res.status(500).json({ message: 'Error ending trip', error: error.message });
     }
 };

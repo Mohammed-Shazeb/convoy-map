@@ -4,6 +4,7 @@ import CreateTripPage from './pages/CreateTripPage.jsx';
 import JoinTripPage from './pages/JoinTripPage.jsx';
 import TripLobbyPage from './pages/TripLobbyPage.jsx';
 import TripLivePage from './pages/TripLivePage.jsx';
+// import SmokeCheckPage from './pages/SmokeCheckPage.jsx';
 
 function App() {
 	return (
@@ -14,6 +15,7 @@ function App() {
 				<Route path="/join" element={<JoinTripPage />} />
 				<Route path="/lobby/:tripId" element={<TripLobbyPage />} />
 				<Route path="/trip/:tripId" element={<TripLivePage />} />
+				{/* <Route path="/smoke-check" element={<SmokeCheckPage />} /> */}
 				<Route path="*" element={<Navigate to="/" replace />} />
 			</Routes>
 		</BrowserRouter>

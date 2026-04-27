@@ -1,20 +1,22 @@
 import express from 'express';
 const router = express.Router();
 
-
-import { createTrip, joinTrip, getTripByCode, getTripStatus, startTrip } from '../controllers/trip.controller.js';
+import { createTrip, joinTrip, getTripByCode, getTripStatus, startTrip, endTrip } from '../controllers/trip.controller.js';
 import {
 	updateLocation,
 	getTripLiveLocations,
 	getTripParticipants,
 } from '../controllers/location.controller.js';
+import { requireGoogleAuth } from '../middleware/auth.middleware.js';
+import { locationUpdateLimiter, tripCreationLimiter } from '../middleware/rateLimit.middleware.js';
 
-router.post('/create', createTrip);
-router.post('/join', joinTrip);
+router.post('/create', tripCreationLimiter, requireGoogleAuth, createTrip);
+router.post('/join', requireGoogleAuth, joinTrip);
 router.get('/code/:tripCode', getTripByCode);
 router.get('/:tripId/status', getTripStatus);
-router.post('/:tripId/start', startTrip);
-router.post('/:tripId/location', updateLocation);
+router.post('/:tripId/start', requireGoogleAuth, startTrip);
+router.post('/:tripId/end', requireGoogleAuth, endTrip);
+router.post('/:tripId/location', locationUpdateLimiter, requireGoogleAuth, updateLocation);
 router.get('/:tripId/locations', getTripLiveLocations);
 router.get('/:tripId/participants', getTripParticipants);
 

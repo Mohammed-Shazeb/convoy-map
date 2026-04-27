@@ -37,7 +37,18 @@ const tripSchema = new mongoose.Schema({
     type: Date,
     default: null,
   },
+  completedAt: {
+    type: Date,
+    default: null,
+  },
 },{timestamps: true});
+
+// Index for active trips lookup
+tripSchema.index({ status: 1, createdAt: -1 });
+// Index for finding trips by code
+tripSchema.index({ tripCode: 1, status: 1 });
+// Index for finding host trips
+tripSchema.index({ hostId: 1, status: 1 });
 
 const Trip =  mongoose.model("Trip", tripSchema);
 export default Trip;

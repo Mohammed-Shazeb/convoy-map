@@ -9,19 +9,23 @@
   "scripts": {
     "dev": "nodemon server.js",
     "start": "node server.js",
-    "test": "echo \"No tests yet\""
+    "test": "vitest run"
   },
   "keywords": [],
   "dependencies": {
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
+    "express-rate-limit": "^7.1.5",
+    "google-auth-library": "^9.14.2",
+    "ioredis": "^5.4.2",
     "mongodb": "^7.1.0",
     "mongoose": "^9.2.4",
     "socket.io": "^4.8.3",
     "socketio": "^1.0.0"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "nodemon": "^3.1.14",
+    "vitest": "^3.2.4"
   }
 }

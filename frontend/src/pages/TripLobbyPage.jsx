@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Clock3, MapPin, Play, Users } from 'lucide-react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { getParticipants, getTripStatus, startTrip } from '../services/api.js';
+import { createSocket } from '../services/socket.js';
 import './TripLobbyPage.css';
 
 function TripLobbyPage() {
@@ -19,6 +20,7 @@ function TripLobbyPage() {
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const socketRef = useRef(null);
 
   const isHost = Boolean(state.isHost);
   const userId = state.userId || null;
@@ -26,7 +28,7 @@ function TripLobbyPage() {
   useEffect(() => {
     let mounted = true;
 
-    const run = async () => {
+    const bootstrap = async () => {
       try {
         setError('');
         const [statusRes, participantsRes] = await Promise.all([
@@ -63,14 +65,39 @@ function TripLobbyPage() {
       }
     };
 
-    run();
-    const intervalId = setInterval(run, 3000);
+    bootstrap();
+
+    const socket = createSocket();
+    socketRef.current = socket;
+    socket.emit('subscribe-lobby', tripId);
+
+    socket.on('participants-updated', (payload) => {
+      if (!payload?.participants) return;
+      setParticipants(payload.participants || []);
+    });
+
+    socket.on('trip-started', (payload) => {
+      if (!payload?.tripId) return;
+      navigate(`/trip/${payload.tripId}`, {
+        replace: true,
+        state: {
+          tripId: payload.tripId,
+          userId,
+          tripCode: tripStatus.tripCode || state.tripCode || null,
+          source: tripStatus.source,
+          destination: tripStatus.destination,
+          tripMode: 'group',
+          hasStarted: true,
+        },
+      });
+    });
 
     return () => {
       mounted = false;
-      clearInterval(intervalId);
+      socketRef.current = null;
+      socket.disconnect();
     };
-  }, [tripId, navigate, state.destination, state.source, state.tripCode, state.tripMode, userId]);
+  }, [tripId, navigate, state.destination, state.source, state.tripCode, state.tripMode, tripStatus.destination, tripStatus.source, tripStatus.tripCode, userId]);
 
   const handleStartTrip = async () => {
     if (!userId) return;
@@ -133,7 +160,7 @@ function TripLobbyPage() {
           </div>
           <div className="lobby-page__status-row">
             <Users size={16} />
-            <span>{memberCountLabel}</span>
+            <span className="lobby-page__member-count">{memberCountLabel}</span>
           </div>
           {error ? <p className="error lobby-page__error">{error}</p> : null}
         </section>

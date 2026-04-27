@@ -1,9 +1,140 @@
 import Trip from "../models/trip.model.js";
 import User from "../models/user.model.js";
 import Vehicle from "../models/vehicle.model.js";
+import { getRedisClient } from "../utils/redisClient.js";
+import { validateCoordinates, validateSpeed, validateHeading } from "../utils/validation.js";
+import { logger } from "../utils/logger.js";
 
+const redis = getRedisClient();
+const CACHE_TTL_SECONDS = 5;
+const LOCATION_FLUSH_MS = 4000;
+const STALE_THRESHOLD_MS = 25000;
 
-// save user live lat/lng, speed, heading, optional vehicle
+// Track user IDs to pending updates for cleanup
+const pendingLocationUpdates = new Map();
+let flushTimer = null;
+
+const cacheKeys = {
+  locations: (tripId) => `trip:${tripId}:locations`,
+  participants: (tripId) => `trip:${tripId}:participants`,
+};
+
+const isOnline = (date) => {
+  if (!date) return false;
+  return Date.now() - new Date(date).getTime() <= STALE_THRESHOLD_MS;
+};
+
+const hydrateLocations = (users) =>
+  users.map((user) => ({
+    userId: user._id,
+    username: user.username,
+    isHost: user.isHost,
+    vehicle: user.vehicleId
+      ? {
+          id: user.vehicleId._id,
+          vehicleName: user.vehicleId.vehicleName,
+          type: user.vehicleId.type,
+        }
+      : null,
+    location: user.location,
+    speed: user.speed,
+    heading: user.heading,
+    lastLocationUpdate: user.lastLocationUpdate,
+    online: isOnline(user.lastLocationUpdate),
+  }));
+
+const hydrateParticipants = (users) =>
+  users.map((user) => ({
+    userId: user._id,
+    username: user.username,
+    isHost: user.isHost,
+    vehicle: user.vehicleId
+      ? {
+          id: user.vehicleId._id,
+          vehicleName: user.vehicleId.vehicleName,
+          type: user.vehicleId.type,
+        }
+      : null,
+  }));
+
+async function flushLocationQueue(io) {
+  if (pendingLocationUpdates.size === 0) return;
+
+  const operations = [];
+  const broadcasts = [];
+
+  pendingLocationUpdates.forEach((payload) => {
+    operations.push({
+      updateOne: {
+        filter: { _id: payload.userId, tripId: payload.tripId },
+        update: {
+          $set: {
+            location: { lat: payload.lat, lng: payload.lng },
+            speed: payload.speed,
+            heading: payload.heading,
+            lastLocationUpdate: payload.lastLocationUpdate,
+          },
+        },
+      },
+    });
+
+    broadcasts.push(payload);
+  });
+
+  pendingLocationUpdates.clear();
+
+  if (operations.length > 0) {
+    try {
+      const result = await User.bulkWrite(operations, { ordered: false });
+      logger.debug('Location updates flushed', { count: result.modifiedCount, upserted: result.upsertedCount });
+    } catch (err) {
+      logger.error('Bulk write failed', { error: err.message, operationCount: operations.length });
+      // Re-add failed operations back to pending
+      broadcasts.forEach((payload) => {
+        pendingLocationUpdates.set(String(payload.userId), payload);
+      });
+      return;
+    }
+  }
+
+  broadcasts.forEach((payload) => {
+    io?.to(payload.tripId).emit('receive-location', {
+      userId: payload.userId,
+      latitude: payload.lat,
+      longitude: payload.lng,
+      speed: payload.speed,
+      heading: payload.heading,
+      timestamp: payload.lastLocationUpdate,
+    });
+  });
+
+  if (redis) {
+    try {
+      const keysToClear = broadcasts.map((b) => [cacheKeys.locations(b.tripId), cacheKeys.participants(b.tripId)]).flat();
+      if (keysToClear.length) {
+        await redis.del(...keysToClear);
+      }
+    } catch (err) {
+      logger.warn('Redis clear failed', { error: err.message });
+    }
+  }
+}
+
+const scheduleFlush = (io) => {
+  if (flushTimer) return;
+  flushTimer = setTimeout(async () => {
+    flushTimer = null;
+    await flushLocationQueue(io);
+  }, LOCATION_FLUSH_MS);
+};
+
+// Export cleanup function for socket handlers
+export const cleanupUserOnDisconnect = (userId) => {
+  pendingLocationUpdates.delete(String(userId));
+  logger.debug('User cleanup on disconnect', { userId });
+};
+
+// save user live lat/lng, speed, heading, optional vehicle (batched)
 export const updateLocation = async (req, res) => {
 	try {
 		const { tripId } = req.params;
@@ -11,6 +142,13 @@ export const updateLocation = async (req, res) => {
 
 		if (!userId || lat === undefined || lng === undefined) {
 			return res.status(400).json({ message: "userId, lat and lng are required" });
+		}
+
+		// Validate coordinates
+		const coordsValidation = validateCoordinates(lat, lng);
+		if (!coordsValidation.valid) {
+			logger.warn('Invalid coordinates received', { error: coordsValidation.error, userId, lat, lng });
+			return res.status(400).json({ message: coordsValidation.error });
 		}
 
 		const trip = await Trip.findById(tripId);
@@ -30,36 +168,45 @@ export const updateLocation = async (req, res) => {
 				type: vehicleType,
 			});
 			user.vehicleId = vehicle._id;
+			await user.save({ validateModifiedOnly: true });
 		}
 
-		user.location = {
-			lat: Number(lat),
-			lng: Number(lng),
+		const now = new Date();
+		const validatedSpeed = validateSpeed(speed);
+		const validatedHeading = validateHeading(heading);
+
+		const payload = {
+			tripId: trip._id.toString(),
+			userId: user._id,
+			lat: coordsValidation.lat,
+			lng: coordsValidation.lng,
+			speed: validatedSpeed,
+			heading: validatedHeading,
+			lastLocationUpdate: now,
 		};
-		user.speed = Number(speed) || 0;
-		user.heading = Number(heading) || 0;
-		user.lastLocationUpdate = new Date();
 
-		await user.save();
+		pendingLocationUpdates.set(String(user._id), payload);
+		scheduleFlush(req.app.get('io'));
 
-		return res.status(200).json({
-			message: "Location updated",
+		return res.status(202).json({
+			message: "Location accepted",
 			user: {
 				userId: user._id,
 				username: user.username,
-				location: user.location,
-				speed: user.speed,
-				heading: user.heading,
-				lastLocationUpdate: user.lastLocationUpdate,
+				location: { lat: payload.lat, lng: payload.lng },
+				speed: payload.speed,
+				heading: payload.heading,
+				lastLocationUpdate: now,
 				vehicleId: user.vehicleId,
 			},
 		});
 	} catch (error) {
+		logger.error('Error updating location', { error: error.message, userId: req.body.userId });
 		return res.status(500).json({ message: "Error updating location", error: error.message });
 	}
 };
 
-//  get all users’ live positions for a trip
+//  get all users’ live positions for a trip (cached, marks stale)
 export const getTripLiveLocations = async (req, res) => {
 	try {
 		const { tripId } = req.params;
@@ -69,60 +216,81 @@ export const getTripLiveLocations = async (req, res) => {
 			return res.status(404).json({ message: "Trip not found" });
 		}
 
+		if (redis) {
+			try {
+				const cached = await redis.get(cacheKeys.locations(tripId));
+				if (cached) {
+					return res.status(200).json(JSON.parse(cached));
+				}
+			} catch (err) {
+				logger.warn('Redis read failed', { error: err.message, tripId });
+			}
+		}
+
 		const users = await User.find({ tripId })
 			.populate("vehicleId")
 			.select("username isHost location speed heading lastLocationUpdate vehicleId");
 
-		return res.status(200).json({
+		const response = {
 			tripId,
-			locations: users.map((user) => ({
-				userId: user._id,
-				username: user.username,
-				isHost: user.isHost,
-				vehicle: user.vehicleId
-					? {
-							id: user.vehicleId._id,
-							vehicleName: user.vehicleId.vehicleName,
-							type: user.vehicleId.type,
-						}
-					: null,
-				location: user.location,
-				speed: user.speed,
-				heading: user.heading,
-				lastLocationUpdate: user.lastLocationUpdate,
-			})),
-		});
+			locations: hydrateLocations(users),
+		};
+
+		if (redis) {
+			try {
+				await redis.set(cacheKeys.locations(tripId), JSON.stringify(response), 'EX', CACHE_TTL_SECONDS);
+			} catch (err) {
+				logger.warn('Redis write failed', { error: err.message, tripId });
+			}
+		}
+
+		return res.status(200).json(response);
 	} catch (error) {
+		logger.error('Error fetching live locations', { error: error.message, tripId: req.params.tripId });
 		return res.status(500).json({ message: "Error fetching live locations", error: error.message });
 	}
 };
 
-// list joined users + vehicle info
+// list joined users + vehicle info (cached)
 export const getTripParticipants = async (req, res) => {
 	try {
 		const { tripId } = req.params;
 
+		if (redis) {
+			try {
+				const cached = await redis.get(cacheKeys.participants(tripId));
+				if (cached) {
+					return res.status(200).json(JSON.parse(cached));
+				}
+			} catch (err) {
+				logger.warn('Redis read failed', { error: err.message, tripId });
+			}
+		}
+
 		const users = await User.find({ tripId })
 			.populate("vehicleId")
-			.select("username isHost vehicleId");
+			.select("username isHost vehicleId lastLocationUpdate");
 
-		return res.status(200).json({
+		const response = {
 			tripId,
 			count: users.length,
-			participants: users.map((user) => ({
-				userId: user._id,
-				username: user.username,
-				isHost: user.isHost,
-				vehicle: user.vehicleId
-					? {
-							id: user.vehicleId._id,
-							vehicleName: user.vehicleId.vehicleName,
-							type: user.vehicleId.type,
-						}
-					: null,
+			participants: hydrateParticipants(users).map((participant) => ({
+				...participant,
+				online: isOnline(users.find((u) => String(u._id) === String(participant.userId))?.lastLocationUpdate),
 			})),
-		});
+		};
+
+		if (redis) {
+			try {
+				await redis.set(cacheKeys.participants(tripId), JSON.stringify(response), 'EX', CACHE_TTL_SECONDS);
+			} catch (err) {
+				logger.warn('Redis write failed', { error: err.message, tripId });
+			}
+		}
+
+		return res.status(200).json(response);
 	} catch (error) {
+		logger.error('Error fetching participants', { error: error.message, tripId: req.params.tripId });
 		return res.status(500).json({ message: "Error fetching participants", error: error.message });
 	}
 };

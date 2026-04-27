@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { MapContainer, Marker, Polyline, TileLayer } from 'react-leaflet';
 import L from 'leaflet';
+import { GoogleLogin } from '@react-oauth/google';
 import {
   ArrowRight,
   MapPin,
   Navigation,
   Play,
+  Pointer,
   Sparkles,
   User,
   User as UserIcon,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import convoyLogo from '../assets/convoy-logo.png';
+import { googleLogin } from '../services/api.js';
 import 'leaflet/dist/leaflet.css';
 import './HomePage.css';
 
@@ -48,10 +51,23 @@ function createVehicleIcon(color, label) {
 
 function HomePage() {
   const navigate = useNavigate();
+  const googleClientIdConfigured = Boolean((import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim());
   const [username, setUsername] = useState(localStorage.getItem('convoy_username') || '');
+  const [authProfile, setAuthProfile] = useState(() => {
+    try {
+      const stored = localStorage.getItem('convoy_auth_profile');
+      return stored ? JSON.parse(stored) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authToken, setAuthToken] = useState(() => localStorage.getItem('convoy_google_credential') || '');
+  const [authError, setAuthError] = useState('');
   const [sheetOpen, setSheetOpen] = useState(false);
   const [travelMode, setTravelMode] = useState('solo');
   const [mapReady, setMapReady] = useState(false);
+
+  const isSignedIn = Boolean(authToken);
 
   useEffect(() => {
     const timer = setTimeout(() => setMapReady(true), 250);
@@ -72,6 +88,11 @@ function HomePage() {
   };
 
   const saveAndGo = (path, extraState = {}) => {
+    if (!isSignedIn) {
+      setAuthError('Please sign in with Google before creating or joining a trip.');
+      return;
+    }
+
     const savedUsername = persistUsername();
     navigate(path, {
       state: {
@@ -79,6 +100,24 @@ function HomePage() {
         ...extraState,
       },
     });
+  };
+
+  const handleGoogleSuccess = async (credentialResponse) => {
+    if (!credentialResponse?.credential) return;
+    try {
+      setAuthError('');
+      const data = await googleLogin({ credential: credentialResponse.credential });
+      localStorage.setItem('convoy_google_credential', credentialResponse.credential);
+      setAuthToken(credentialResponse.credential);
+      setAuthProfile(data.profile);
+      localStorage.setItem('convoy_auth_profile', JSON.stringify(data.profile));
+      if (data.profile?.name) {
+        setUsername(data.profile.name);
+        localStorage.setItem('convoy_username', data.profile.name);
+      }
+    } catch (err) {
+      setAuthError(err.message);
+    }
   };
 
   return (
@@ -115,7 +154,7 @@ function HomePage() {
 
       <div className="home-page__content">
         <header className={`home-page__topbar ${mapReady ? 'animate-fade-in' : ''}`}>
-          <div className="home-page__brand-chip">
+          <div className="home-page__brand-chip" onClick={() => navigate('/')}>
             <img src={convoyLogo} alt="Convoy logo" className="home-page__logo" />
           </div>
           <span className="home-page__brand-name">Convoy</span>
@@ -159,6 +198,27 @@ function HomePage() {
               </button>
             </div>
 
+            <div className="home-page__auth-row">
+              {googleClientIdConfigured ? (
+                <GoogleLogin
+                  onSuccess={handleGoogleSuccess}
+                  onError={() => setAuthError('Google sign-in failed, try again.')}
+                  shape="pill"
+                  size="medium"
+                  text="continue_with"
+                />
+              ) : (
+                <p className="error" style={{ margin: 0 }}>
+                  Google sign-in is not configured. Set VITE_GOOGLE_CLIENT_ID in frontend .env.
+                </p>
+              )}
+              {authProfile?.name ? (
+                <p className="home-page__auth-note">Signed in as {authProfile.name}</p>
+              ) : (
+                <p className="home-page__auth-note">Sign in with Google to create or join trips</p>
+              )}
+              {authError ? <p className="error" style={{ marginTop: '6px' }}>{authError}</p> : null}
+            </div>
 
           </div>
         </div>

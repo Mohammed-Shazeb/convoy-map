@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { getParticipants, getTripByCode, joinTrip } from '../services/api.js';
+import { createSocket } from '../services/socket.js';
 import { ArrowLeft, Car, Bike, Truck, MapPin, Users, Hash, User as UserIcon, ArrowRight } from 'lucide-react';
 import './JoinTripPage.css';
 
 function JoinTripPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const AUTH_TOKEN_KEY = 'convoy_google_credential';
   const initialUsername = useMemo(
     () => location.state?.username || localStorage.getItem('convoy_username') || '',
     [location.state?.username]
@@ -25,6 +27,7 @@ function JoinTripPage() {
   const [joinedRoom, setJoinedRoom] = useState(null);
   const [roomParticipants, setRoomParticipants] = useState([]);
   const debounceRef = useRef(null);
+  const socketRef = useRef(null);
 
   useEffect(() => {
     const code = form.tripCode.trim();
@@ -52,28 +55,56 @@ function JoinTripPage() {
 
     let mounted = true;
 
-    const syncParticipants = async () => {
+    const bootstrap = async () => {
       try {
         const data = await getParticipants(joinedRoom.tripId);
-        if (!mounted) return;
-        setRoomParticipants(data.participants || []);
+        if (mounted) setRoomParticipants(data.participants || []);
       } catch {
-        if (!mounted) return;
+        // ignore
       }
     };
 
-    syncParticipants();
-    const intervalId = setInterval(syncParticipants, 5000);
+    bootstrap();
+
+    const socket = createSocket();
+    socketRef.current = socket;
+    socket.emit('subscribe-lobby', joinedRoom.tripId);
+
+    socket.on('participants-updated', (payload) => {
+      if (!payload?.participants) return;
+      setRoomParticipants(payload.participants);
+    });
+
+    socket.on('trip-started', (payload) => {
+      if (!payload?.tripId) return;
+      navigate(`/trip/${payload.tripId}`, {
+        replace: true,
+        state: {
+          tripId: payload.tripId,
+          userId: joinedRoom.userId,
+          tripCode: joinedRoom.tripCode,
+          source: joinedRoom.source,
+          destination: joinedRoom.destination,
+          tripMode: joinedRoom.tripMode || 'group',
+          hasStarted: true,
+        },
+      });
+    });
 
     return () => {
       mounted = false;
-      clearInterval(intervalId);
+      socketRef.current = null;
+      socket.disconnect();
     };
-  }, [joinedRoom?.tripId]);
+  }, [joinedRoom?.tripId, joinedRoom?.destination, joinedRoom?.source, joinedRoom?.tripCode, joinedRoom?.tripMode, joinedRoom?.userId, navigate]);
 
   const onSubmit = async (event) => {
     event.preventDefault();
     if (joinedRoom) return;
+    if (!localStorage.getItem(AUTH_TOKEN_KEY)) {
+      setError('Please sign in with Google first.');
+      return;
+    }
     setError('');
     setLoading(true);
 
@@ -93,6 +124,7 @@ function JoinTripPage() {
         source: data.source,
         destination: data.destination,
         tripMode: data.tripMode,
+        hasStarted: Boolean(data.hasStarted),
       });
 
       setRoomParticipants((prev) => {
@@ -111,6 +143,22 @@ function JoinTripPage() {
       });
 
       setError('');
+
+      if (data.hasStarted) {
+        navigate(`/trip/${data.tripId}`, {
+          replace: true,
+          state: {
+            tripId: data.tripId,
+            userId: data.userId,
+            tripCode: data.tripCode || form.tripCode.trim().toUpperCase(),
+            source: data.source,
+            destination: data.destination,
+            tripMode: data.tripMode,
+            hasStarted: true,
+          },
+        });
+        return;
+      }
     } catch (submitError) {
       setError(submitError.message);
     } finally {

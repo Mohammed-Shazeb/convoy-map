@@ -18,5 +18,7 @@ const vehicleSchema = new mongoose.Schema({
   },
 }, { timestamps: true });
 
+vehicleSchema.index({ tripId: 1 });
+
 const Vehicle = mongoose.model("Vehicle", vehicleSchema);
 export default Vehicle;

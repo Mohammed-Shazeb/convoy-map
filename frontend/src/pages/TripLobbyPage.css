@@ -160,6 +160,11 @@
   color: hsl(var(--muted-foreground));
 }
 
+.lobby-page__member-count {
+  font-weight: 600;
+  color: hsl(var(--primary));
+}
+
 .lobby-page__error {
   margin: 0.5rem 0 0;
 }

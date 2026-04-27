@@ -60,6 +60,19 @@
   padding: 1.25rem 1.25rem 2rem;
 }
 
+.home-page__auth-row {
+  margin-top: 12px;
+  display: grid;
+  gap: 6px;
+  align-items: center;
+  width: fit-content;
+}
+
+.home-page__auth-note {
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+}
+
 .home-page__topbar {
   display: flex;
   align-items: center;
@@ -68,6 +81,7 @@
 }
 
 .home-page__brand-chip {
+  cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;

@@ -1,4 +1,4 @@
-import { geocode, fetchRoute, suggest } from "../services/map.service.js";
+import { geocode, fetchRoute, reverseGeocode, suggest } from "../services/map.service.js";
 
 export const getGeocode = async (req, res) => {
   try {
@@ -54,6 +54,25 @@ export const suggestLocations = async (req, res) => {
     return res.json(suggestions);
   } catch (err) {
     return res.status(500).json({ message: err.message || "Suggestion failed" });
+  }
+}
+
+export const getReverseGeocode = async (req, res) => {
+  try {
+    const { lat, lon } = req.query;
+    if (lat === undefined || lon === undefined) {
+      return res.status(400).json({ message: "Both lat and lon are required" });
+    }
+
+    const result = await reverseGeocode(lat, lon);
+
+    if (!result) {
+      return res.status(404).json({ message: "Location not found" });
+    }
+
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ message: err.message || "Reverse geocoding failed" });
   }
 }
 
