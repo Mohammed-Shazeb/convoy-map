@@ -26,3 +26,12 @@ out/
 # Logs
 logs/
 *.log
+
+# Local reports
+FIX_SUMMARY.md
+SECURITY_FIX_REPORT.md
+PRODUCTION_FIXES.md
+DEPLOYMENT_GUIDE.md
+
+# Claude artifacts
+.claude/
