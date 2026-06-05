@@ -1,7 +1,12 @@
 import { OAuth2Client } from 'google-auth-library';
 import { logger } from '../utils/logger.js';
+import { getRedisClient } from '../utils/redisClient.js';
+import crypto from 'crypto';
 
 let googleClient = null;
+ 
+const redis = getRedisClient();
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 
 function getGoogleClient() {
   if (googleClient) return googleClient;
@@ -51,9 +56,49 @@ export const googleLogin = async (req, res) => {
 
     logger.info('User logged in', { email: payload.email });
 
+    // Create a server-side session token (if Redis available) so the client
+    // can use a long-lived session instead of reusing short-lived Google tokens.
+    let sessionToken = null;
+    if (redis) {
+      try {
+        const sessionId = crypto.randomUUID();
+        const sessionKey = `session:${sessionId}`;
+        const sessionData = {
+          googleId: payload.sub,
+          email: payload.email,
+          name: payload.name,
+          picture: payload.picture,
+          createdAt: Date.now(),
+        };
+        await redis.set(sessionKey, JSON.stringify(sessionData), 'EX', SESSION_TTL_SECONDS);
+        sessionToken = sessionId;
+      } catch (err) {
+        logger.warn('Failed to create session in Redis', { error: err.message });
+      }
+    }
+
+    // If we created a server-side session, set it as an HttpOnly cookie.
+    if (sessionToken) {
+      const cookieOptions = {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'lax',
+        maxAge: SESSION_TTL_SECONDS * 1000,
+        path: '/',
+      };
+      try {
+        res.cookie('session_token', sessionToken, cookieOptions);
+      } catch (err) {
+        // Some environments might not support res.cookie; ignore silently.
+        logger.warn('Failed to set session cookie', { error: err.message });
+      }
+    }
+
     return res.status(200).json({
       profile,
-      token: credential,
+      // `sessionToken` is also returned for compatibility when testing.
+      sessionToken,
+      googleToken: credential,
       expiresAt: payload.exp ? payload.exp * 1000 : null,
     });
   } catch (error) {

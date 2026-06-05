@@ -31,13 +31,11 @@ function formatLog(level, message, metadata) {
 function writeLog(level, message, metadata) {
   const logEntry = formatLog(level, message, metadata);
   const logFile = path.join(LOG_DIR, `${level.toLowerCase()}.log`);
-  
-  try {
-    fs.appendFileSync(logFile, logEntry + '\n');
-  } catch (err) {
+
+  fs.promises.appendFile(logFile, logEntry + '\n').catch((err) => {
     console.error('Failed to write log:', err.message);
-  }
-  
+  });
+
   // Also log to console in development
   if (process.env.NODE_ENV !== 'production') {
     console.log(logEntry);

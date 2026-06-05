@@ -18,7 +18,7 @@ import {
 import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { getLiveLocations, getParticipants, getRoute, searchLocations, updateLocation } from '../services/api.js';
+import { endTrip, getLiveLocations, getParticipants, getRoute, getRouteByCoords, searchLocations, updateLocation } from '../services/api.js';
 import { createSocket } from '../services/socket.js';
 import 'leaflet/dist/leaflet.css';
 import './TripLivePage.css';
@@ -133,6 +133,12 @@ function TripLivePage() {
   const destination = state.destination || 'Destination';
   const source = state.source || 'Starting Point';
   const tripMode = state.tripMode || 'solo';
+  // Determine host status from navigation state OR participants returned by server
+  const isHost = useMemo(() => {
+    if (state.isHost) return true;
+    if (!state.userId || !participants) return false;
+    return participants.some((p) => String(p.userId) === String(state.userId) && p.isHost === true);
+  }, [state.isHost, state.userId, participants]);
 
   // Validate and normalize trip coordinates with multiple fallback checks
   const validateCoordinates = (lat, lng) => {
@@ -223,51 +229,6 @@ function TripLivePage() {
   useEffect(() => {
     let mounted = true;
 
-    const fetchOsrmRoute = async () => {
-      const fromQuery = (source || '').trim();
-      const toQuery = (destination || '').trim();
-
-      if (!fromQuery || !toQuery || fromQuery === 'Starting Point' || toQuery === 'Destination') {
-        if (mounted) setOsrmRouteCoords([]);
-        return;
-      }
-
-      try {
-        const routeData = await getRoute(fromQuery, toQuery);
-        const geometryCoords = routeData?.geometry?.coordinates;
-
-        if (!mounted) return;
-
-        if (Array.isArray(geometryCoords) && geometryCoords.length >= 2) {
-          const latLngCoords = geometryCoords
-            .filter((coord) => Array.isArray(coord) && coord.length >= 2)
-            .map(([lng, lat]) => [Number(lat), Number(lng)])
-            .filter(([lat, lng]) => validateCoordinates(lat, lng));
-
-          setOsrmRouteCoords(latLngCoords.length >= 2 ? latLngCoords : []);
-          if (latLngCoords.length >= 2) {
-            const mid = latLngCoords[Math.floor(latLngCoords.length / 2)];
-            setRouteCenter(mid);
-          }
-          return;
-        }
-
-        setOsrmRouteCoords([]);
-      } catch {
-        if (mounted) setOsrmRouteCoords([]);
-      }
-    };
-
-    fetchOsrmRoute();
-
-    return () => {
-      mounted = false;
-    };
-  }, [source, destination]);
-
-  useEffect(() => {
-    let mounted = true;
-
     const fetchData = async () => {
       try {
         const [participantsRes, locationsRes] = await Promise.all([
@@ -297,6 +258,54 @@ function TripLivePage() {
       mounted = false;
     };
   }, [tripId]);
+
+  useEffect(() => {
+    let active = true;
+    let timer;
+
+    const refreshParticipants = async () => {
+      try {
+        const data = await getParticipants(tripId);
+        if (active) setParticipants(data.participants || []);
+      } catch {
+        // ignore refresh errors
+      }
+    };
+
+    refreshParticipants();
+    timer = setInterval(refreshParticipants, 5000);
+
+    return () => {
+      active = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [tripId]);
+
+  useEffect(() => {
+    let active = true;
+    let timer;
+
+    const refreshStatus = async () => {
+      try {
+        const status = await getTripStatus(tripId);
+        if (!active) return;
+        if (status.status && status.status !== 'active') {
+          setError('Trip has ended.');
+          navigate('/', { replace: true });
+        }
+      } catch {
+        // ignore status refresh errors
+      }
+    };
+
+    refreshStatus();
+    timer = setInterval(refreshStatus, 10000);
+
+    return () => {
+      active = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [tripId, navigate]);
 
   // Auto-geocode locations if coordinates are missing but location names are provided
   const [autoGeocodedSource, setAutoGeocodedSource] = useState(null);
@@ -348,6 +357,60 @@ function TripLivePage() {
   const finalSourceCoords = sourceCoords || autoGeocodedSource;
   const finalDestinationCoords = destinationCoords || autoGeocodedDest;
 
+  useEffect(() => {
+    let mounted = true;
+
+    const fetchOsrmRoute = async () => {
+      const fromQuery = (source || '').trim();
+      const toQuery = (destination || '').trim();
+
+      const hasCoords = Array.isArray(finalSourceCoords) && Array.isArray(finalDestinationCoords);
+
+      if (!hasCoords && (!fromQuery || !toQuery || fromQuery === 'Starting Point' || toQuery === 'Destination')) {
+        if (mounted) setOsrmRouteCoords([]);
+        return;
+      }
+
+      try {
+        const routeData = hasCoords
+          ? await getRouteByCoords(
+              finalSourceCoords[0],
+              finalSourceCoords[1],
+              finalDestinationCoords[0],
+              finalDestinationCoords[1]
+            )
+          : await getRoute(fromQuery, toQuery);
+        const geometryCoords = routeData?.geometry?.coordinates;
+
+        if (!mounted) return;
+
+        if (Array.isArray(geometryCoords) && geometryCoords.length >= 2) {
+          const latLngCoords = geometryCoords
+            .filter((coord) => Array.isArray(coord) && coord.length >= 2)
+            .map(([lng, lat]) => [Number(lat), Number(lng)])
+            .filter(([lat, lng]) => validateCoordinates(lat, lng));
+
+          setOsrmRouteCoords(latLngCoords.length >= 2 ? latLngCoords : []);
+          if (latLngCoords.length >= 2) {
+            const mid = latLngCoords[Math.floor(latLngCoords.length / 2)];
+            setRouteCenter(mid);
+          }
+          return;
+        }
+
+        setOsrmRouteCoords([]);
+      } catch {
+        if (mounted) setOsrmRouteCoords([]);
+      }
+    };
+
+    fetchOsrmRoute();
+
+    return () => {
+      mounted = false;
+    };
+  }, [source, destination, finalSourceCoords, finalDestinationCoords]);
+
   // Performance: Track last update time and pending updates for throttling
   const lastUpdateTimeRef = useRef(0);
   const pendingUpdatesRef = useRef(new Map());
@@ -396,6 +459,17 @@ function TripLivePage() {
     socketRef.current = socket;
     socket.emit('join-trip-room', tripId);
 
+    socket.on('participants-updated', (payload) => {
+      if (!payload?.participants) return;
+      setParticipants(payload.participants || []);
+    });
+
+    socket.on('trip-ended', (payload) => {
+      if (!payload?.tripId) return;
+      setError('Trip has ended.');
+      navigate('/', { replace: true });
+    });
+
     // Performance: Throttle updates to 5-second intervals, batch rapid updates
     socket.on('receive-location', (payload) => {
       const now = Date.now();
@@ -423,6 +497,8 @@ function TripLivePage() {
       if (updateBatchTimerRef.current) {
         clearTimeout(updateBatchTimerRef.current);
       }
+      socket.off('participants-updated');
+      socket.off('trip-ended');
       socketRef.current = null;
       socket.disconnect();
     };
@@ -535,6 +611,12 @@ function TripLivePage() {
 
   const me = useMemo(() => members.find((member) => member.isYou) || members[0] || null, [members]);
 
+  // Debug: log which coordinates are used for map center
+  useEffect(() => {
+    // eslint-disable-next-line no-console
+    console.debug('Map center source:', { currentCoords, meCoords: me?.coords, routeCenter, finalSourceCoords, finalDestinationCoords });
+  }, [currentCoords, me?.coords, routeCenter, finalSourceCoords, finalDestinationCoords]);
+
   const mapCenter = useMemo(() => {
     // Priority 1: Current user's location (highest priority)
     if (currentCoords) return currentCoords;
@@ -612,6 +694,7 @@ function TripLivePage() {
 
   const isSoloTrip = tripMode === 'solo';
   const showCopyButton = !isSoloTrip && Boolean(tripCode);
+  const memberCount = isSoloTrip ? Math.max(members.length, 1) : members.length;
 
   const handleCopy = async () => {
     await navigator.clipboard.writeText(tripCode);
@@ -635,7 +718,27 @@ function TripLivePage() {
     await handleCopy();
   };
 
+  const handleEndTrip = async () => {
+    if (!isHost) {
+      setError('Only the host can end the trip.');
+      return;
+    }
+
+    try {
+      await endTrip(tripId, { userId: state.userId });
+      navigate('/', { replace: true });
+    } catch (endError) {
+      setError(endError.message);
+    }
+  };
+
   const centerOnMe = () => {
+    // Prefer actual device location if available, otherwise use member coords
+    if (currentCoords) {
+      setFlyTarget({ lat: currentCoords[0], lng: currentCoords[1] });
+      return;
+    }
+
     if (me?.coords) {
       setFlyTarget({ lat: me.coords[0], lng: me.coords[1] });
     }
@@ -795,7 +898,7 @@ function TripLivePage() {
 
             <div className="trip-page__count-badge">
               <Users size={13} />
-              <span>{members.length}</span>
+              <span>{memberCount}</span>
             </div>
           </div>
 
@@ -821,7 +924,7 @@ function TripLivePage() {
             <span className="trip-page__fab-label">Center</span>
           </div>
           <div className="trip-page__fab-item">
-            <FloatingButton icon={<Power size={18} />} label="End Trip" onClick={() => navigate('/')} variant="destructive" />
+            <FloatingButton icon={<Power size={18} />} label="End Trip" onClick={handleEndTrip} variant="destructive" />
             <span className="trip-page__fab-label">End</span>
           </div>
         </div>

@@ -1,5 +1,6 @@
 import { geocode, fetchRoute, reverseGeocode, suggest } from "../services/map.service.js";
 
+// Convert place name → coordinates
 export const getGeocode = async (req, res) => {
   try {
     const { q } = req.query;
@@ -20,13 +21,42 @@ export const getGeocode = async (req, res) => {
 
 export const getRoute = async (req, res) => {
   try {
-    const { from, to } = req.query;
-    if (!from || !to) {
+    const { from, to, fromLat, fromLng, toLat, toLng } = req.query;
+
+    const hasCoords =
+      fromLat !== undefined &&
+      fromLng !== undefined &&
+      toLat !== undefined &&
+      toLng !== undefined;
+
+    if (!hasCoords && (!from || !to)) {
       return res.status(400).json({ message: "Both from and to are required" });
     }
 
-    const origin = await geocode(from);
-    const destination = await geocode(to);
+    let origin;
+    let destination;
+
+    if (hasCoords) {
+      const originLat = Number(fromLat);
+      const originLng = Number(fromLng);
+      const destLat = Number(toLat);
+      const destLng = Number(toLng);
+
+      if (
+        Number.isNaN(originLat) ||
+        Number.isNaN(originLng) ||
+        Number.isNaN(destLat) ||
+        Number.isNaN(destLng)
+      ) {
+        return res.status(400).json({ message: 'Invalid coordinates' });
+      }
+
+      origin = { lat: originLat, lon: originLng };
+      destination = { lat: destLat, lon: destLng };
+    } else {
+      origin = await geocode(from);
+      destination = await geocode(to);
+    }
 
     if (!origin || !destination) {
       return res.status(404).json({ message: "Could not locate one of the places" });
@@ -57,6 +87,7 @@ export const suggestLocations = async (req, res) => {
   }
 }
 
+// Convert coordinates → place name
 export const getReverseGeocode = async (req, res) => {
   try {
     const { lat, lon } = req.query;

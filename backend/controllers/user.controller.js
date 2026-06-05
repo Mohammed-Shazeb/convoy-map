@@ -11,8 +11,8 @@ async function getAuthenticatedUser(req) {
 }
 
 export const getUser = async (req, res) => {
-    try {
-        const { userId } = req.params;
+  try {
+    const { userId } = req.params;
     const currentUser = await getAuthenticatedUser(req);
 
     if (!currentUser) {
@@ -23,25 +23,25 @@ export const getUser = async (req, res) => {
       return res.status(403).json({ message: 'Forbidden' });
     }
 
-        const user = await User.findById(userId).populate('tripId');
+    const user = await User.findById(userId).populate('tripId');
 
-        if (!user) {
-            return res.status(404).json({ message: "User not found" });
-        }
-        res.json({
-            username: user.username,
-            trip: user.tripId ? {
-                tripCode: user.tripId.tripCode,
-                source: user.tripId.source,
-                destination: user.tripId.destination,
-                status: user.tripId.status
-            } : null,
-            isHost: user.isHost
-        });
-    } catch (error) {   
-        logger.error('Error fetching user', { error: error.message, userId: req.params.userId });
-        res.status(500).json({ message: "Error fetching user", error });
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
     }
+    res.json({
+      username: user.username,
+      trip: user.tripId ? {
+        tripCode: user.tripId.tripCode,
+        source: user.tripId.source,
+        destination: user.tripId.destination,
+        status: user.tripId.status
+      } : null,
+      isHost: user.isHost
+    });
+  } catch (error) {
+    logger.error('Error fetching user', { error: error.message, userId: req.params.userId });
+    res.status(500).json({ message: "Error fetching user", error });
+  }
 };
 
 // Logout user - mark token as invalidated
@@ -61,10 +61,30 @@ export const logout = async (req, res) => {
     // Invalidate token in Redis (if Redis is available)
     if (redis) {
       try {
+        // Remove any server-side session mapping for this token
+        const sessionKey = `session:${token}`;
+        try {
+          await redis.del(sessionKey);
+        } catch (err) {
+          logger.warn('Failed to delete session key', { error: err.message, sessionKey });
+        }
+
+        // Also blacklist the raw token string (covers Google tokens)
         const tokenKey = `blacklisted_token:${token}`;
-        // Set token as blacklisted for 24 hours
         await redis.set(tokenKey, '1', 'EX', 24 * 60 * 60);
-        logger.info('Token blacklisted', { userId: user._id });
+        // Clear session cookie for the client
+        try {
+          res.clearCookie('session_token', {
+            httpOnly: true,
+            secure: process.env.NODE_ENV === 'production',
+            sameSite: 'lax',
+            path: '/',
+          });
+        } catch (err) {
+          logger.warn('Failed to clear session cookie', { error: err.message });
+        }
+
+        logger.info('Token blacklisted and session removed', { userId: user._id });
       } catch (err) {
         logger.warn('Failed to blacklist token', { error: err.message });
       }

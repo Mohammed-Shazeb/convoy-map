@@ -14,9 +14,11 @@ import {
   Users,
 } from 'lucide-react';
 import convoyLogo from '../assets/convoy-logo.png';
-import { createTrip, reverseGeocode, searchLocations, startTrip } from '../services/api.js';
+import { createTrip, getParticipants, reverseGeocode, searchLocations, startTrip } from '../services/api.js';
+import { createSocket } from '../services/socket.js';
+import { isAuthenticated } from '../utils/auth.js';
+import { getCreateTripMissingFields } from '../utils/validation.js';
 
-const AUTH_TOKEN_KEY = 'convoy_google_credential';
 const CREATE_TRIP_DRAFT_KEY = 'convoy_create_trip_draft';
 
 function LocationInput({
@@ -69,7 +71,10 @@ function LocationInput({
                 <button
                   key={index}
                   type="button"
-                  onClick={() => onSuggestionSelect(suggestion)}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    onSuggestionSelect(suggestion);
+                  }}
                   className="create-page__suggestion-item"
                 >
                   <span className="create-page__suggestion-label">{suggestion.label}</span>
@@ -156,9 +161,48 @@ function CreateTripPage() {
   const [createdTrip, setCreatedTrip] = useState(null);
   const [tripGenerated, setTripGenerated] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showValidation, setShowValidation] = useState(false);
+  const [startingTrip, setStartingTrip] = useState(false);
+  const [lobbyParticipants, setLobbyParticipants] = useState([]);
   const [currentLocationStatus, setCurrentLocationStatus] = useState('idle');
   const [currentLocationUpdatedAt, setCurrentLocationUpdatedAt] = useState(null);
   const suggestionCacheRef = useRef(new Map());
+  const socketRef = useRef(null);
+  const isSignedIn = isAuthenticated();
+  const missingFields = getCreateTripMissingFields(form);
+  const isFormValid = missingFields.length === 0;
+
+  useEffect(() => {
+    if (!tripGenerated || form.tripMode !== 'group' || !createdTrip?.tripId) return;
+
+    let mounted = true;
+
+    const bootstrap = async () => {
+      try {
+        const data = await getParticipants(createdTrip.tripId);
+        if (mounted) setLobbyParticipants(data.participants || []);
+      } catch {
+        // ignore bootstrap errors for lobby updates
+      }
+    };
+
+    bootstrap();
+
+    const socket = createSocket();
+    socketRef.current = socket;
+    socket.emit('subscribe-lobby', createdTrip.tripId);
+
+    socket.on('participants-updated', (payload) => {
+      if (!payload?.participants) return;
+      setLobbyParticipants(payload.participants || []);
+    });
+
+    return () => {
+      mounted = false;
+      socketRef.current = null;
+      socket.disconnect();
+    };
+  }, [createdTrip?.tripId, form.tripMode, tripGenerated]);
 
   // Persist draft locally for accidental refresh protection
   useEffect(() => {
@@ -185,16 +229,48 @@ function CreateTripPage() {
   }, [form, createdTrip]);
 
   const handleGenerate = async () => {
-    if (!localStorage.getItem(AUTH_TOKEN_KEY)) {
+    setShowValidation(true);
+
+    if (!isSignedIn) {
       setError('Please sign in with Google first.');
+      return;
+    }
+
+    if (!isFormValid) {
+      setError('Please complete all required fields before generating a trip.');
+      return;
+    }
+
+    if (tripGenerated && createdTrip) {
+      setError('');
       return;
     }
 
     setError('');
     setLoading(true);
 
+
     try {
       localStorage.setItem('convoy_username', form.username.trim());
+      // If coordinates were not explicitly selected from suggestions, attempt
+      // to geocode the free-form location text so the trip can center on-map.
+      if (!selectedSourceCoordinates && form.source && form.source.trim().length > 0) {
+        try {
+          const g = await geocodeLocation(form.source.trim());
+          if (g) setSelectedSourceCoordinates({ lat: g.lat, lon: g.lon });
+        } catch (err) {
+          // ignore geocode failures; trip can still be created with free-form names
+        }
+      }
+
+      if (!selectedDestinationCoordinates && form.destination && form.destination.trim().length > 0) {
+        try {
+          const g2 = await geocodeLocation(form.destination.trim());
+          if (g2) setSelectedDestinationCoordinates({ lat: g2.lat, lon: g2.lon });
+        } catch (err) {
+          // ignore
+        }
+      }
       const data = await createTrip({
         username: form.username.trim(),
         source: form.source.trim(),
@@ -216,12 +292,21 @@ function CreateTripPage() {
             tripCode: data.tripCode || null,
             source: form.source,
             destination: form.destination,
-            sourceCoordinates: selectedSourceCoordinates,
-            destinationCoordinates: selectedDestinationCoordinates,
+            sourceCoordinates: selectedSourceCoordinates
+              ? [selectedSourceCoordinates.lat, selectedSourceCoordinates.lon]
+              : null,
+            destinationCoordinates: selectedDestinationCoordinates
+              ? [selectedDestinationCoordinates.lat, selectedDestinationCoordinates.lon]
+              : null,
             tripMode: form.tripMode,
+            isHost: true,
+            hasStarted: true,
           },
         });
+        return;
       }
+
+      return;
     } catch (submitError) {
       setError(submitError.message);
     } finally {
@@ -232,38 +317,47 @@ function CreateTripPage() {
   const onSubmit = async (event) => {
     event.preventDefault();
 
-    if (!localStorage.getItem(AUTH_TOKEN_KEY)) {
+    setShowValidation(true);
+
+    if (!isSignedIn) {
       setError('Please sign in with Google first.');
       return;
     }
 
-    if (form.tripMode === 'group' && !tripGenerated) {
-      await handleGenerate();
+    if (!isFormValid) {
+      setError('Please complete all required fields before starting the trip.');
       return;
     }
 
-    if (createdTrip) {
-      if (form.tripMode === 'group') {
+    if (form.tripMode === 'group' && createdTrip) {
+      if (startingTrip) return;
+      setStartingTrip(true);
+      try {
         await startTrip(createdTrip.tripId, { userId: createdTrip.userId });
+        localStorage.removeItem(CREATE_TRIP_DRAFT_KEY);
+        navigate(`/trip/${createdTrip.tripId}`, {
+          state: {
+            tripId: createdTrip.tripId,
+            userId: createdTrip.userId,
+            tripCode: createdTrip.tripCode || null,
+            source: form.source,
+            destination: form.destination,
+            sourceCoordinates: selectedSourceCoordinates,
+            destinationCoordinates: selectedDestinationCoordinates,
+            tripMode: form.tripMode,
+            isHost: true,
+            hasStarted: true,
+          },
+        });
+      } catch (submitError) {
+        setError(submitError.message);
+      } finally {
+        setStartingTrip(false);
       }
-
-      localStorage.removeItem(CREATE_TRIP_DRAFT_KEY);
-
-      navigate(`/trip/${createdTrip.tripId}`, {
-        state: {
-          tripId: createdTrip.tripId,
-          userId: createdTrip.userId,
-          tripCode: createdTrip.tripCode || null,
-          source: form.source,
-          destination: form.destination,
-          sourceCoordinates: selectedSourceCoordinates,
-          destinationCoordinates: selectedDestinationCoordinates,
-          tripMode: form.tripMode,
-          isHost: true,
-          hasStarted: true,
-        },
-      });
+      return;
     }
+
+    await handleGenerate();
   };
 
   const handleCopy = async () => {
@@ -302,7 +396,7 @@ function CreateTripPage() {
       } finally {
         setLoadingFlags((prev) => ({ ...prev, source: false }));
       }
-    }, 220);
+    }, 300);
 
     return () => clearTimeout(timeoutId);
   }, [typedSourceText, selectedSourceCoordinates, form.source]);
@@ -336,7 +430,7 @@ function CreateTripPage() {
       } finally {
         setLoadingFlags((prev) => ({ ...prev, destination: false }));
       }
-    }, 220);
+    }, 300);
 
     return () => clearTimeout(timeoutId);
   }, [typedDestinationText, selectedDestinationCoordinates, form.destination]);
@@ -410,7 +504,7 @@ function CreateTripPage() {
     
     <div className="create-page">
       <div className="create-page__bg">
-        <svg width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">
+        <svg width="100%" height="100%" viewBox="0 0 400 400" xmlns="http://www.w3.org/2000/svg">
           <defs>
             <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
               <path d="M 40 0 L 0 0 0 40" fill="none" stroke="hsl(199 89% 48%)" strokeWidth="0.5" />
@@ -420,7 +514,7 @@ function CreateTripPage() {
           <circle cx="30%" cy="20%" r="60" fill="none" stroke="hsl(152 60% 46%)" strokeWidth="0.8" opacity="0.5" />
           <circle cx="70%" cy="60%" r="90" fill="none" stroke="hsl(199 89% 48%)" strokeWidth="0.8" opacity="0.4" />
           <path
-            d="M 10% 80% Q 40% 30% 90% 50%"
+            d="M 40 320 Q 160 120 360 200"
             fill="none"
             stroke="hsl(199 89% 48%)"
             strokeWidth="1"
@@ -574,13 +668,16 @@ function CreateTripPage() {
                 </div>
               </div>
 
+              {showValidation && !isFormValid ? (
+                <p className="error">Please complete all required fields to continue.</p>
+              ) : null}
               {error ? <p className="error">{error}</p> : null}
 
               {!tripGenerated ? (
                 <button
                   type="button"
                   onClick={handleGenerate}
-                  disabled={loading || !form.tripMode}
+                  disabled={loading || !isFormValid || !isSignedIn}
                   className="create-page__button create-page__button--primary"
                 >
                   {loading ? 'Generating...' : form.tripMode === 'group' ? 'Generate Trip' : 'Prepare Solo Trip'}
@@ -601,22 +698,33 @@ function CreateTripPage() {
               </div>
 
               <div>
-                <p className="create-page__members-title">Joined Members (1)</p>
+                <p className="create-page__members-title">
+                  Joined Members ({Math.max(lobbyParticipants.length, 1)})
+                </p>
                 <div className="create-page__member-list">
-                  <div className="create-page__member animate-fade-in">
-                    <div className="create-page__member-avatar">
-                      {(form.username || 'Y').slice(0, 1).toUpperCase()}
+                  {(lobbyParticipants.length ? lobbyParticipants : [{
+                    userId: 'host',
+                    username: form.username || 'You',
+                    vehicle: { type: form.vehicleType, vehicleName: form.vehicleName || 'Vehicle' },
+                    isHost: true,
+                  }]).map((member) => (
+                    <div key={member.userId} className="create-page__member animate-fade-in">
+                      <div className="create-page__member-avatar">
+                        {(member.username || 'U').slice(0, 1).toUpperCase()}
+                      </div>
+                      <div className="create-page__member-info">
+                        <p className="create-page__member-name">{member.username || 'Member'}</p>
+                        <p className="create-page__member-vehicle">{member.vehicle?.type || 'member'}</p>
+                      </div>
+                      {member.vehicle?.type === 'car' ? (
+                        <Car size={16} color="hsl(var(--muted-foreground))" />
+                      ) : member.vehicle?.type === 'bike' ? (
+                        <Bike size={16} color="hsl(var(--muted-foreground))" />
+                      ) : (
+                        <Users size={16} color="hsl(var(--muted-foreground))" />
+                      )}
                     </div>
-                    <div className="create-page__member-info">
-                      <p className="create-page__member-name">{form.username || 'You'}</p>
-                      <p className="create-page__member-vehicle">{form.vehicleType}</p>
-                    </div>
-                    {form.vehicleType === 'car' ? (
-                      <Car size={16} color="hsl(var(--muted-foreground))" />
-                    ) : (
-                      <Bike size={16} color="hsl(var(--muted-foreground))" />
-                    )}
-                  </div>
+                  ))}
                 </div>
               </div>
             </div>
@@ -626,9 +734,13 @@ function CreateTripPage() {
 
           {(form.tripMode === 'solo' && createdTrip) || tripGenerated ? (
             <div className="create-page__footer animate-slide-up">
-              <button className="create-page__button create-page__button--secondary" type="submit">
+              <button
+                className="create-page__button create-page__button--secondary"
+                type="submit"
+                disabled={!isSignedIn || startingTrip}
+              >
                 <Play size={18} />
-                Start Trip
+                {startingTrip ? 'Starting...' : 'Start Trip'}
               </button>
             </div>
           ) : null}

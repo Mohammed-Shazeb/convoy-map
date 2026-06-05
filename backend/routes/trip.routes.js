@@ -12,12 +12,12 @@ import { locationUpdateLimiter, tripCreationLimiter } from '../middleware/rateLi
 
 router.post('/create', tripCreationLimiter, requireGoogleAuth, createTrip);
 router.post('/join', requireGoogleAuth, joinTrip);
-router.get('/code/:tripCode', getTripByCode);
-router.get('/:tripId/status', getTripStatus);
+router.get('/code/:tripCode', requireGoogleAuth, getTripByCode);
+router.get('/:tripId/status', requireGoogleAuth, getTripStatus);
 router.post('/:tripId/start', requireGoogleAuth, startTrip);
 router.post('/:tripId/end', requireGoogleAuth, endTrip);
 router.post('/:tripId/location', locationUpdateLimiter, requireGoogleAuth, updateLocation);
-router.get('/:tripId/locations', getTripLiveLocations);
-router.get('/:tripId/participants', getTripParticipants);
+router.get('/:tripId/locations', requireGoogleAuth, getTripLiveLocations);
+router.get('/:tripId/participants', requireGoogleAuth, getTripParticipants);
 
 export default router;

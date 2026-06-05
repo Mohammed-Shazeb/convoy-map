@@ -2,13 +2,13 @@ import Trip from "../models/trip.model.js";
 import User from "../models/user.model.js";
 import Vehicle from "../models/vehicle.model.js";
 import { getRedisClient } from "../utils/redisClient.js";
-import { validateCoordinates, validateSpeed, validateHeading } from "../utils/validation.js";
+import { sanitizeVehicleName, validateCoordinates, validateSpeed, validateHeading } from "../utils/validation.js";
 import { logger } from "../utils/logger.js";
 
 const redis = getRedisClient();
-const CACHE_TTL_SECONDS = 5;
-const LOCATION_FLUSH_MS = 4000;
-const STALE_THRESHOLD_MS = 25000;
+const CACHE_TTL_SECONDS = 5;  //Cached data in Redis lives for 5 seconds
+const LOCATION_FLUSH_MS = 4000;  //Location updates are saved to the database every 4 seconds
+const STALE_THRESHOLD_MS = 25000; // If a user hasn’t updated their location in 25 seconds, they are considered offline
 
 // Track user IDs to pending updates for cleanup
 const pendingLocationUpdates = new Map();
@@ -18,6 +18,13 @@ const cacheKeys = {
   locations: (tripId) => `trip:${tripId}:locations`,
   participants: (tripId) => `trip:${tripId}:participants`,
 };
+
+async function getAuthenticatedUser(req, tripId) {
+	const googleId = req.authUser?.googleId;
+	if (!googleId) return null;
+	const query = tripId ? { authSub: googleId, tripId } : { authSub: googleId };
+	return User.findOne(query);
+}
 
 const isOnline = (date) => {
   if (!date) return false;
@@ -138,10 +145,15 @@ export const cleanupUserOnDisconnect = (userId) => {
 export const updateLocation = async (req, res) => {
 	try {
 		const { tripId } = req.params;
-		const { userId, lat, lng, speed = 0, heading = 0, vehicleName, vehicleType } = req.body;
+		const { lat, lng, speed = 0, heading = 0, vehicleName, vehicleType } = req.body;
+		const authUser = await getAuthenticatedUser(req, tripId);
 
-		if (!userId || lat === undefined || lng === undefined) {
-			return res.status(400).json({ message: "userId, lat and lng are required" });
+		if (!authUser) {
+			return res.status(401).json({ message: "Authenticated user not found" });
+		}
+
+		if (lat === undefined || lng === undefined) {
+			return res.status(400).json({ message: "lat and lng are required" });
 		}
 
 		// Validate coordinates
@@ -156,16 +168,26 @@ export const updateLocation = async (req, res) => {
 			return res.status(404).json({ message: "Trip not found or inactive" });
 		}
 
-		const user = await User.findOne({ _id: userId, tripId });
+		const user = await User.findOne({ _id: authUser._id, tripId });
 		if (!user) {
 			return res.status(404).json({ message: "User not found in this trip" });
 		}
 
-		if (vehicleName && vehicleType && !user.vehicleId) {
+		const sanitizedVehicleName = sanitizeVehicleName(vehicleName);
+		const normalizedVehicleType = typeof vehicleType === 'string' ? vehicleType.toLowerCase() : null;
+		const validVehicleTypes = new Set(['car', 'bike', 'others']);
+
+		if (vehicleName || vehicleType) {
+			if (!sanitizedVehicleName || !normalizedVehicleType || !validVehicleTypes.has(normalizedVehicleType)) {
+				return res.status(400).json({ message: 'Invalid vehicle information' });
+			}
+		}
+
+		if (sanitizedVehicleName && normalizedVehicleType && !user.vehicleId) {
 			const vehicle = await Vehicle.create({
 				tripId,
-				vehicleName,
-				type: vehicleType,
+				vehicleName: sanitizedVehicleName,
+				type: normalizedVehicleType,
 			});
 			user.vehicleId = vehicle._id;
 			await user.save({ validateModifiedOnly: true });
@@ -210,6 +232,15 @@ export const updateLocation = async (req, res) => {
 export const getTripLiveLocations = async (req, res) => {
 	try {
 		const { tripId } = req.params;
+		const authUser = await getAuthenticatedUser(req, tripId);
+
+		if (!authUser) {
+			return res.status(401).json({ message: "Authenticated user not found" });
+		}
+
+		if (String(authUser.tripId) !== String(tripId)) {
+			return res.status(403).json({ message: "Forbidden" });
+		}
 
 		const trip = await Trip.findById(tripId);
 		if (!trip) {
@@ -255,6 +286,15 @@ export const getTripLiveLocations = async (req, res) => {
 export const getTripParticipants = async (req, res) => {
 	try {
 		const { tripId } = req.params;
+		const authUser = await getAuthenticatedUser(req, tripId);
+
+		if (!authUser) {
+			return res.status(401).json({ message: "Authenticated user not found" });
+		}
+
+		if (String(authUser.tripId) !== String(tripId)) {
+			return res.status(403).json({ message: "Forbidden" });
+		}
 
 		if (redis) {
 			try {

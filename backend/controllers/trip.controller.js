@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import Trip from '../models/trip.model.js';
 import User from '../models/user.model.js';
 import Vehicle from '../models/vehicle.model.js';
@@ -12,6 +13,13 @@ const cacheKeys = {
     locations: (tripId) => `trip:${tripId}:locations`,
     participants: (tripId) => `trip:${tripId}:participants`,
 };
+
+async function getAuthenticatedUser(req, tripId) {
+    const googleId = req.authUser?.googleId;
+    if (!googleId) return null;
+    const query = tripId ? { authSub: googleId, tripId } : { authSub: googleId };
+    return User.findOne(query);
+}
 
 async function broadcastParticipants(tripId, req) {
     const io = req.app?.get('io');
@@ -77,56 +85,93 @@ export const createTrip = async (req, res) => {
             return res.status(400).json({ message: "tripMode must be either 'solo' or 'group'" });
         }
 
-        // Enhanced trip code generation with retry logic for unique constraint
-        let tripCode;
-        let isUnique = false;
-        let attempts = 0;
-        const maxAttempts = 5;
-        
-        while (!isUnique && attempts < maxAttempts) {
-            tripCode = generateRoomCode();
-            try {
-                const existing = await Trip.findOne({ tripCode });
-                if (!existing) isUnique = true;
-            } catch (err) {
-                logger.warn('Trip code lookup failed', { error: err.message, attempt: attempts });
-                attempts++;
-            }
-            attempts++;
-        }
-        
-        if (!isUnique) {
-            logger.error('Failed to generate unique trip code', { attempts: maxAttempts });
-            return res.status(500).json({ message: 'Failed to create trip code. Please try again.' });
-        }
+                // Generate trip code with retry on duplicate key errors.
+                // Create the host once, then attempt to create the trip & vehicle
+                // inside a transaction. On duplicate tripCode, retry without
+                // recreating the host.
+                const maxAttempts = 5;
+                let newTrip = null;
+                let vehicleData = null;
+                let tripCode = null;
 
-        const host = await User.create({
-            username: sanitizedUsername,
-            isHost: true,
-            authProvider: 'google',
-            authSub: req.authUser?.googleId || null,
-        });
+                const host = await User.create({
+                    username: sanitizedUsername,
+                    isHost: true,
+                    authProvider: 'google',
+                    authSub: req.authUser?.googleId || null,
+                });
 
-        const newTrip = await Trip.create({
-            tripCode,
-            source: sanitizedSource,
-            destination: sanitizedDestination,
-            status: 'active',
-            hostId: host._id,
-            tripMode: normalizedTripMode,
-            hasStarted: normalizedTripMode === 'solo',
-            startedAt: normalizedTripMode === 'solo' ? new Date() : null,
-        });
+                let lastError = null;
 
-        const vehicleData = await Vehicle.create({
-            tripId: newTrip._id,
-            vehicleName: sanitizedVehicleName,
-            type: normalizedVehicleType,
-        });
+                for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+                    tripCode = generateRoomCode();
+                    const session = await mongoose.startSession();
+                    session.startTransaction();
 
-        host.tripId = newTrip._id;
-        host.vehicleId = vehicleData._id;
-        await host.save();
+                    try {
+                        newTrip = await Trip.create([
+                            {
+                                tripCode,
+                                source: sanitizedSource,
+                                destination: sanitizedDestination,
+                                status: 'active',
+                                hostId: host._id,
+                                tripMode: normalizedTripMode,
+                                hasStarted: normalizedTripMode === 'solo',
+                                startedAt: normalizedTripMode === 'solo' ? new Date() : null,
+                            },
+                        ], { session });
+
+                        // Trip.create with array returns an array
+                        newTrip = newTrip[0];
+
+                        const vehicleArr = await Vehicle.create([
+                            {
+                                tripId: newTrip._id,
+                                vehicleName: sanitizedVehicleName,
+                                type: normalizedVehicleType,
+                            },
+                        ], { session });
+
+                        vehicleData = vehicleArr[0];
+
+                        // Update the previously created host to link trip and vehicle
+                        await User.updateOne({ _id: host._id }, { $set: { tripId: newTrip._id, vehicleId: vehicleData._id } }, { session });
+
+                        await session.commitTransaction();
+                        session.endSession();
+                        break;
+                    } catch (err) {
+                        await session.abortTransaction();
+                        session.endSession();
+
+                        const isDuplicate = err?.code === 11000 || err?.message?.toLowerCase()?.includes('duplicate');
+                        if (isDuplicate) {
+                            lastError = err;
+                            logger.warn('Trip code collision, retrying', { attempt, tripCode });
+                            newTrip = null;
+                            vehicleData = null;
+                            continue;
+                        }
+
+                        throw err;
+                    }
+                }
+
+                if (!newTrip || !host || !vehicleData) {
+                    // Cleanup host if we failed to create a trip
+                    try {
+                        await User.findByIdAndDelete(host._id);
+                    } catch (e) {
+                        logger.warn('Failed to cleanup host after trip creation failure', { error: e.message, hostId: host._id });
+                    }
+
+                    logger.error('Failed to generate unique trip code', {
+                        attempts: maxAttempts,
+                        error: lastError?.message,
+                    });
+                    return res.status(500).json({ message: 'Failed to create trip code. Please try again.' });
+                }
 
         await clearTripCaches(newTrip._id);
         broadcastParticipants(newTrip._id, req).catch((err) => {
@@ -216,22 +261,37 @@ export const joinTrip = async (req, res) => {
             });
         }
 
-        const newUser = await User.create({
-            username: sanitizedUsername,
-            tripId: trip._id,
-            isHost: false,
-            authProvider: 'google',
-            authSub: req.authUser?.googleId || null,
-        });
+        const session = await mongoose.startSession();
+        session.startTransaction();
 
-        const vehicleData = await Vehicle.create({
-            tripId: trip._id,
-            vehicleName: sanitizedVehicleName,
-            type: normalizedVehicleType,
-        });
+        let newUser;
+        let vehicleData;
 
-        newUser.vehicleId = vehicleData._id;
-        await newUser.save();
+        try {
+            [newUser] = await User.create([{
+                username: sanitizedUsername,
+                tripId: trip._id,
+                isHost: false,
+                authProvider: 'google',
+                authSub: req.authUser?.googleId || null,
+            }], { session });
+
+            [vehicleData] = await Vehicle.create([{
+                tripId: trip._id,
+                vehicleName: sanitizedVehicleName,
+                type: normalizedVehicleType,
+            }], { session });
+
+            newUser.vehicleId = vehicleData._id;
+            await newUser.save({ session });
+
+            await session.commitTransaction();
+        } catch (err) {
+            await session.abortTransaction();
+            throw err;
+        } finally {
+            session.endSession();
+        }
 
         await clearTripCaches(trip._id);
         broadcastParticipants(trip._id, req).catch((err) => {
@@ -360,10 +420,10 @@ export const startTrip = async (req, res) => {
 export const endTrip = async (req, res) => {
     try {
         const { tripId } = req.params;
-        const { userId } = req.body;
+        const authUser = await getAuthenticatedUser(req, tripId);
 
-        if (!userId) {
-            return res.status(400).json({ message: 'userId is required' });
+        if (!authUser) {
+            return res.status(401).json({ message: 'Authenticated user not found' });
         }
 
         const trip = await Trip.findById(tripId);
@@ -375,7 +435,7 @@ export const endTrip = async (req, res) => {
             return res.status(400).json({ message: 'Trip is not active' });
         }
 
-        if (String(trip.hostId) !== String(userId)) {
+        if (String(trip.hostId) !== String(authUser._id)) {
             return res.status(403).json({ message: 'Only host can end trip' });
         }
 
@@ -395,7 +455,7 @@ export const endTrip = async (req, res) => {
             });
         }
 
-        logger.info('Trip ended', { tripId: trip._id, hostId: userId, duration: trip.completedAt - trip.startedAt });
+        logger.info('Trip ended', { tripId: trip._id, hostId: authUser._id, duration: trip.completedAt - trip.startedAt });
 
         return res.status(200).json({
             message: 'Trip ended successfully',

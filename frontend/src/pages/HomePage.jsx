@@ -15,7 +15,13 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import convoyLogo from '../assets/convoy-logo.png';
-import { googleLogin } from '../services/api.js';
+import {
+  getStoredAuthProfile,
+  getStoredAuthToken,
+  googleLogin,
+  storeAuthSession,
+  clearAuthSession,
+} from '../services/api.js';
 import 'leaflet/dist/leaflet.css';
 import './HomePage.css';
 
@@ -53,15 +59,8 @@ function HomePage() {
   const navigate = useNavigate();
   const googleClientIdConfigured = Boolean((import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim());
   const [username, setUsername] = useState(localStorage.getItem('convoy_username') || '');
-  const [authProfile, setAuthProfile] = useState(() => {
-    try {
-      const stored = localStorage.getItem('convoy_auth_profile');
-      return stored ? JSON.parse(stored) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [authToken, setAuthToken] = useState(() => localStorage.getItem('convoy_google_credential') || '');
+  const [authProfile, setAuthProfile] = useState(() => getStoredAuthProfile());
+  const [authToken, setAuthToken] = useState(() => getStoredAuthToken());
   const [authError, setAuthError] = useState('');
   const [sheetOpen, setSheetOpen] = useState(false);
   const [travelMode, setTravelMode] = useState('solo');
@@ -107,10 +106,13 @@ function HomePage() {
     try {
       setAuthError('');
       const data = await googleLogin({ credential: credentialResponse.credential });
-      localStorage.setItem('convoy_google_credential', credentialResponse.credential);
+      storeAuthSession({
+        token: credentialResponse.credential,
+        expiresAt: data.expiresAt,
+        profile: data.profile,
+      });
       setAuthToken(credentialResponse.credential);
       setAuthProfile(data.profile);
-      localStorage.setItem('convoy_auth_profile', JSON.stringify(data.profile));
       if (data.profile?.name) {
         setUsername(data.profile.name);
         localStorage.setItem('convoy_username', data.profile.name);
@@ -118,6 +120,22 @@ function HomePage() {
     } catch (err) {
       setAuthError(err.message);
     }
+  };
+
+  const handleStartJourney = () => {
+    if (!isSignedIn) {
+      setAuthError('Please sign in with Google before creating or joining a trip.');
+      setSheetOpen(false);
+      return;
+    }
+    setSheetOpen(true);
+  };
+
+  const handleLogout = () => {
+    clearAuthSession();
+    setAuthToken('');
+    setAuthProfile(null);
+    setAuthError('');
   };
 
   return (
@@ -158,6 +176,23 @@ function HomePage() {
             <img src={convoyLogo} alt="Convoy logo" className="home-page__logo" />
           </div>
           <span className="home-page__brand-name">Convoy</span>
+          <div className="home-page__topbar-actions">
+            {isSignedIn ? (
+              <button type="button" className="home-page__logout" onClick={handleLogout}>
+                Log out
+              </button>
+            ) : googleClientIdConfigured ? (
+              <GoogleLogin
+                onSuccess={handleGoogleSuccess}
+                onError={() => setAuthError('Google sign-in failed, try again.')}
+                shape="pill"
+                size="medium"
+                text="continue_with"
+              />
+            ) : (
+              <span className="home-page__signed-in">Sign-in unavailable</span>
+            )}
+          </div>
         </header>
 
         <div className="home-page__hero">
@@ -181,7 +216,8 @@ function HomePage() {
               <button
                 type="button"
                 className="home-page__primary-cta"
-                onClick={() => setSheetOpen(true)}
+                onClick={handleStartJourney}
+                disabled={!isSignedIn}
               >
                 <Sparkles size={15} />
                 <span>Start Journey</span>
@@ -192,6 +228,7 @@ function HomePage() {
                 type="button"
                 className="home-page__secondary-cta"
                 onClick={() => saveAndGo('/join')}
+                disabled={!isSignedIn}
               >
                 <Play size={14} className="home-page__secondary-icon" />
                 <span>Join Trip</span>
@@ -199,24 +236,16 @@ function HomePage() {
             </div>
 
             <div className="home-page__auth-row">
-              {googleClientIdConfigured ? (
-                <GoogleLogin
-                  onSuccess={handleGoogleSuccess}
-                  onError={() => setAuthError('Google sign-in failed, try again.')}
-                  shape="pill"
-                  size="medium"
-                  text="continue_with"
-                />
-              ) : (
-                <p className="error" style={{ margin: 0 }}>
-                  Google sign-in is not configured. Set VITE_GOOGLE_CLIENT_ID in frontend .env.
-                </p>
-              )}
               {authProfile?.name ? (
                 <p className="home-page__auth-note">Signed in as {authProfile.name}</p>
               ) : (
                 <p className="home-page__auth-note">Sign in with Google to create or join trips</p>
               )}
+              {!googleClientIdConfigured ? (
+                <p className="error" style={{ margin: 0 }}>
+                  Google sign-in is not configured. Set VITE_GOOGLE_CLIENT_ID in frontend .env.
+                </p>
+              ) : null}
               {authError ? <p className="error" style={{ marginTop: '6px' }}>{authError}</p> : null}
             </div>
 
@@ -224,7 +253,7 @@ function HomePage() {
         </div>
       </div>
 
-      {sheetOpen ? (
+      {sheetOpen && isSignedIn ? (
         <div className="home-page__sheet-root">
           <button
             type="button"

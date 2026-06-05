@@ -3,12 +3,13 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { getParticipants, getTripByCode, joinTrip } from '../services/api.js';
 import { createSocket } from '../services/socket.js';
 import { ArrowLeft, Car, Bike, Truck, MapPin, Users, Hash, User as UserIcon, ArrowRight } from 'lucide-react';
+import { isAuthenticated } from '../utils/auth.js';
+import { getJoinTripMissingFields } from '../utils/validation.js';
 import './JoinTripPage.css';
 
 function JoinTripPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const AUTH_TOKEN_KEY = 'convoy_google_credential';
   const initialUsername = useMemo(
     () => location.state?.username || localStorage.getItem('convoy_username') || '',
     [location.state?.username]
@@ -26,8 +27,12 @@ function JoinTripPage() {
   const [previewError, setPreviewError] = useState('');
   const [joinedRoom, setJoinedRoom] = useState(null);
   const [roomParticipants, setRoomParticipants] = useState([]);
+  const [showValidation, setShowValidation] = useState(false);
   const debounceRef = useRef(null);
   const socketRef = useRef(null);
+  const isSignedIn = isAuthenticated();
+  const missingFields = getJoinTripMissingFields(form);
+  const isFormValid = missingFields.length === 0;
 
   useEffect(() => {
     const code = form.tripCode.trim();
@@ -101,12 +106,20 @@ function JoinTripPage() {
   const onSubmit = async (event) => {
     event.preventDefault();
     if (joinedRoom) return;
-    if (!localStorage.getItem(AUTH_TOKEN_KEY)) {
+    setShowValidation(true);
+
+    if (!isSignedIn) {
       setError('Please sign in with Google first.');
+      return;
+    }
+
+    if (!isFormValid) {
+      setError('Please complete all required fields before joining.');
       return;
     }
     setError('');
     setLoading(true);
+
 
     try {
       localStorage.setItem('convoy_username', form.username.trim());
@@ -126,6 +139,7 @@ function JoinTripPage() {
         tripMode: data.tripMode,
         hasStarted: Boolean(data.hasStarted),
       });
+
 
       setRoomParticipants((prev) => {
         const existing = prev.some((member) => String(member.userId) === String(data.userId));
@@ -259,6 +273,11 @@ function JoinTripPage() {
             </div>
           ) : null}
 
+          {showValidation && !isFormValid ? (
+            <p className="error" style={{ marginTop: '1rem' }}>
+              Please complete all required fields to continue.
+            </p>
+          ) : null}
           {error ? <p className="error" style={{ marginTop: '1rem' }}>{error}</p> : null}
 
           {joinedRoom ? (
@@ -290,7 +309,11 @@ function JoinTripPage() {
           <div className="join-page__spacer" />
 
           <div className="join-page__footer animate-fade-in" style={{ animationDelay: '0.3s', animationFillMode: 'both' }}>
-            <button className="join-page__button" type="submit" disabled={loading || Boolean(joinedRoom)}>
+            <button
+              className="join-page__button"
+              type="submit"
+              disabled={loading || Boolean(joinedRoom) || !isFormValid || !isSignedIn}
+            >
               {joinedRoom ? 'Joined' : loading ? 'Joining...' : 'Join Trip'}
               <ArrowRight size={18} />
             </button>
