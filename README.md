@@ -1,6 +1,7 @@
 # ConvoyMap
 
 ConvoyMap is a real-time trip coordination app. Create a trip, share a code, and track your convoy live on a shared map with Socket.io updates.
+[video from linkedIn](https://www.linkedin.com/feed/update/urn:li:activity:7471452632818118656/)
 
 ## Features
 - Google sign-in (ID token based)
