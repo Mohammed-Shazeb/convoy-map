@@ -1,7 +1,6 @@
-import { getStoredAuthToken, getStoredAuthProfile } from '../services/api.js';
+import { getStoredAuthProfile } from '../services/api.js';
 
 export function isAuthenticated() {
-  // Consider user authenticated if we have a stored Google token OR a stored profile
-  // (profile is saved when server issues a session cookie).
-  return Boolean(getStoredAuthToken() || getStoredAuthProfile());
+  // Cached profile is only a UX hint; the server validates the session cookie.
+  return Boolean(getStoredAuthProfile());
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bike,
@@ -8,35 +8,77 @@ import {
   ChevronUp,
   Copy,
   Crosshair,
+  MapPinOff,
   Moon,
   Power,
   Share2,
   Sun,
   Truck,
   Users,
+  WifiOff,
 } from 'lucide-react';
 import { MapContainer, Marker, Polyline, Popup, TileLayer, useMap } from 'react-leaflet';
 import L from 'leaflet';
+import MovingMarker from '../components/MovingMarker.jsx';
+import { normalizeLocation, mergeLocations, isLocationFresh, SEND_INTERVAL_MS, escapeMarkerLabel } from '../utils/liveTracking.js';
+import { bindTripConnection } from '../utils/tripConnection.js';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { endTrip, getLiveLocations, getParticipants, getRoute, getRouteByCoords, searchLocations, updateLocation } from '../services/api.js';
+import {
+  endTrip,
+  getLiveLocations,
+  getParticipants,
+  getRoute,
+  getRouteByCoords,
+  getScopedStorageKey,
+  getTripStatus,
+  searchLocations,
+  updateLocation,
+} from '../services/api.js';
 import { createSocket } from '../services/socket.js';
+import { getTripSession, resolveCurrentParticipant, saveTripSession } from '../utils/tripSession.js';
 import 'leaflet/dist/leaflet.css';
 import './TripLivePage.css';
 
 const DEFAULT_CENTER = [19.076, 72.8777];
 const MEMBER_COLORS = ['#0ea5e9', '#22c55e', '#f59e0b', '#a855f7', '#ef4444', '#14b8a6'];
+function validateCoordinates(lat, lng) {
+  const latNumber = Number(lat);
+  const lngNumber = Number(lng);
+  return (
+    !Number.isNaN(latNumber) &&
+    !Number.isNaN(lngNumber) &&
+    latNumber >= -90 &&
+    latNumber <= 90 &&
+    lngNumber >= -180 &&
+    lngNumber <= 180
+  );
+}
 
-function normalizeLocation(entry) {
-  if (!entry) return null;
+function extractCoordinates(coordObject) {
+  if (!coordObject) return null;
 
-  const lat = entry.location?.lat ?? entry.lat ?? entry.latitude ?? null;
-  const lng = entry.location?.lng ?? entry.lng ?? entry.longitude ?? null;
+  let lat = coordObject.lat ?? coordObject.latitude ?? coordObject.Lat ?? coordObject.Latitude;
+  let lng = coordObject.lon ?? coordObject.lng ?? coordObject.longitude ?? coordObject.Lng ?? coordObject.Long ?? coordObject.Longitude;
 
-  if (lat === null || lng === null || Number.isNaN(Number(lat)) || Number.isNaN(Number(lng))) {
-    return null;
+  if ((lat === undefined || lng === undefined) && coordObject.location) {
+    lat = lat ?? coordObject.location.lat ?? coordObject.location.latitude;
+    lng = lng ?? coordObject.location.lon ?? coordObject.location.lng ?? coordObject.location.longitude;
   }
 
-  return [Number(lat), Number(lng)];
+  if ((lat === undefined || lng === undefined) && Array.isArray(coordObject.coordinates) && coordObject.coordinates.length >= 2) {
+    lng = coordObject.coordinates[0];
+    lat = coordObject.coordinates[1];
+  }
+
+  if (Array.isArray(coordObject) && coordObject.length >= 2) {
+    [lat, lng] = coordObject;
+  }
+
+  if (lat !== undefined && lng !== undefined && validateCoordinates(lat, lng)) {
+    return [Number(lat), Number(lng)];
+  }
+
+  return null;
 }
 
 function createVehicleIcon(color, label) {
@@ -44,20 +86,20 @@ function createVehicleIcon(color, label) {
     className: 'convoy-marker',
     html: `
       <div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
-        <span style="background:hsl(210 30% 12%);color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:6px;white-space:nowrap;margin-bottom:4px;font-family:'Plus Jakarta Sans',sans-serif;">${label}</span>
+        <span style="background:hsl(210 30% 12%);color:#fff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:6px;white-space:nowrap;margin-bottom:4px;font-family:'Plus Jakarta Sans',sans-serif;">${escapeMarkerLabel(label)}</span>
         <div style="width:32px;height:32px;border-radius:50%;background:${color};border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,0.35);display:flex;align-items:center;justify-content:center;">
           <div style="width:10px;height:10px;border-radius:50%;background:#fff;"></div>
         </div>
       </div>
     `,
     iconSize: [60, 50],
-    iconAnchor: [30, 50],
+    iconAnchor: [30, 34],
   });
 }
 
 function createPinIcon(color, label = '') {
-  const labelHtml = label ? `<span style="background:hsl(210 30% 12%);color:#fff;font-size:9px;font-weight:700;padding:1px 6px;border-radius:4px;white-space:nowrap;margin-bottom:3px;font-family:'Plus Jakarta Sans',sans-serif;display:block;">${label}</span>` : '';
-  
+  const labelHtml = label ? `<span style="background:hsl(210 30% 12%);color:#fff;font-size:9px;font-weight:700;padding:1px 6px;border-radius:4px;white-space:nowrap;margin-bottom:3px;font-family:'Plus Jakarta Sans',sans-serif;display:block;">${escapeMarkerLabel(label)}</span>` : '';
+
   return L.divIcon({
     className: '',
     html: `<div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">${labelHtml}<div style="width:18px;height:18px;background:${color};border:3px solid #fff;border-radius:50%;box-shadow:0 0 12px ${color}cc;"></div></div>`,
@@ -74,6 +116,20 @@ function FlyToTarget({ lat, lng }) {
   }, [lat, lng, map]);
 
   return null;
+}
+
+function VehicleMarker({ member }) {
+  const color = member.isOnline ? member.color : '#9ca3af';
+  const icon = useMemo(() => createVehicleIcon(color, member.username), [color, member.username]);
+  return (
+    <MovingMarker position={member.coords} fresh={member.isOnline} icon={icon}>
+      <Popup>
+        <span className="trip-page__popup-name">{member.username}</span>
+        {' - '}{member.vehicle?.type || 'vehicle'}
+        {!member.isOnline ? ' • last known location' : ''}
+      </Popup>
+    </MovingMarker>
+  );
 }
 
 function haversineKm(from, to) {
@@ -101,6 +157,7 @@ function FloatingButton({ icon, label, onClick, variant = 'default' }) {
     <button
       type="button"
       title={label}
+      aria-label={label}
       onClick={onClick}
       className={`trip-page__fab ${variant === 'destructive' ? 'trip-page__fab--destructive' : ''}`}
     >
@@ -113,235 +170,206 @@ function TripLivePage() {
   const { tripId } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const state = location.state || {};
+  const routeState = location.state || {};
+  const storedSession = useMemo(() => getTripSession(tripId) || {}, [tripId]);
+  const username = useMemo(
+    () =>
+      routeState.username ||
+      storedSession.username ||
+      localStorage.getItem(getScopedStorageKey('convoy_username')) ||
+      '',
+    [routeState.username, storedSession.username]
+  );
+  const sessionUserId = routeState.userId || storedSession.userId || null;
 
   const [participants, setParticipants] = useState([]);
   const [liveLocations, setLiveLocations] = useState([]);
+  const [tripMeta, setTripMeta] = useState(() => ({
+    source: routeState.source || storedSession.source || '',
+    destination: routeState.destination || storedSession.destination || '',
+    tripCode: routeState.tripCode || storedSession.tripCode || '',
+    tripMode: routeState.tripMode || storedSession.tripMode || 'group',
+    hasStarted: routeState.hasStarted ?? storedSession.hasStarted ?? true,
+    status: 'active',
+    hostId: null,
+  }));
+  const [bootState, setBootState] = useState('loading');
+  const [bootError, setBootError] = useState('');
+  const [reloadToken, setReloadToken] = useState(0);
+  const [ended, setEnded] = useState(false);
   const [error, setError] = useState('');
   const [sheetOpen, setSheetOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [flyTarget, setFlyTarget] = useState(null);
-  const [mapTheme, setMapTheme] = useState('dark'); // 'dark' or 'light'
+  const [mapTheme, setMapTheme] = useState('dark');
   const [osrmRouteCoords, setOsrmRouteCoords] = useState([]);
   const [routeCenter, setRouteCenter] = useState(null);
   const [currentCoords, setCurrentCoords] = useState(null);
+  const [gpsAccuracy, setGpsAccuracy] = useState(null);
+  const sendingLocationRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [connectionState, setConnectionState] = useState('connecting');
+  const [telemetryError, setTelemetryError] = useState('');
+  const [geoState, setGeoState] = useState(() =>
+    typeof navigator !== 'undefined' && (!navigator.geolocation || !window.isSecureContext) ? 'unavailable' : 'unknown'
+  );
+  const [autoGeocodedSource, setAutoGeocodedSource] = useState(null);
+  const [autoGeocodedDest, setAutoGeocodedDest] = useState(null);
   const socketRef = useRef(null);
   const lastLocationSentAtRef = useRef(0);
+  const copyTimerRef = useRef(null);
 
-  const tripCode = state.tripCode || null;
-  const destination = state.destination || 'Destination';
-  const source = state.source || 'Starting Point';
-  const tripMode = state.tripMode || 'solo';
-  // Determine host status from navigation state OR participants returned by server
+  const currentParticipant = useMemo(
+    () => resolveCurrentParticipant(participants, { userId: sessionUserId, username }),
+    [participants, sessionUserId, username]
+  );
+  const currentUserId = sessionUserId || currentParticipant?.userId || null;
   const isHost = useMemo(() => {
-    if (state.isHost) return true;
-    if (!state.userId || !participants) return false;
-    return participants.some((p) => String(p.userId) === String(state.userId) && p.isHost === true);
-  }, [state.isHost, state.userId, participants]);
+    if (currentParticipant) return Boolean(currentParticipant.isHost);
+    if (currentUserId && tripMeta.hostId) return String(tripMeta.hostId) === String(currentUserId);
+    return Boolean(routeState.isHost ?? storedSession.isHost);
+  }, [currentParticipant, currentUserId, tripMeta.hostId, routeState.isHost, storedSession.isHost]);
 
-  // Validate and normalize trip coordinates with multiple fallback checks
-  const validateCoordinates = (lat, lng) => {
-    const latNum = Number(lat);
-    const lngNum = Number(lng);
-    return (
-      !Number.isNaN(latNum) &&
-      !Number.isNaN(lngNum) &&
-      latNum >= -90 &&
-      latNum <= 90 &&
-      lngNum >= -180 &&
-      lngNum <= 180
-    );
-  };
+  const explicitSourceCoords = useMemo(
+    () =>
+      extractCoordinates(routeState.sourceCoordinates) ||
+      extractCoordinates(storedSession.sourceCoordinates),
+    [routeState.sourceCoordinates, storedSession.sourceCoordinates]
+  );
+  const explicitDestinationCoords = useMemo(
+    () =>
+      extractCoordinates(routeState.destinationCoordinates) ||
+      extractCoordinates(storedSession.destinationCoordinates),
+    [routeState.destinationCoordinates, storedSession.destinationCoordinates]
+  );
+  const finalSourceCoords = explicitSourceCoords || autoGeocodedSource;
+  const finalDestinationCoords = explicitDestinationCoords || autoGeocodedDest;
 
-  // Helper to extract coordinates from various formats
-  const extractCoordinates = (coordObj) => {
-    if (!coordObj) return null;
-    
-    // Try multiple property name combinations
-    let lat = coordObj.lat ?? coordObj.latitude ?? coordObj.Lat ?? coordObj.Latitude;
-    let lng = coordObj.lon ?? coordObj.lng ?? coordObj.longitude ?? coordObj.Lng ?? coordObj.Long ?? coordObj.Longitude;
-    
-    // If direct properties don't exist, try nested structures
-    if ((lat === undefined || lng === undefined) && coordObj.location) {
-      lat = lat ?? coordObj.location.lat ?? coordObj.location.latitude;
-      lng = lng ?? coordObj.location.lon ?? coordObj.location.lng ?? coordObj.location.longitude;
+  const refreshLiveData = useCallback(async () => {
+    try {
+      const [participantsRes, locationsRes] = await Promise.all([
+        getParticipants(tripId),
+        getLiveLocations(tripId),
+      ]);
+      const activeIds = new Set((participantsRes.participants || []).map((member) => String(member.userId)));
+      setParticipants(participantsRes.participants || []);
+      setLiveLocations((previous) => mergeLocations([...previous, ...(locationsRes.locations || [])])
+        .filter((entry) => activeIds.has(String(entry.userId))));
+    } catch {
+      // Keep the last snapshot; the next reconnect or poll retries.
     }
-    
-    // Try coordinates property (sometimes used)
-    if ((lat === undefined || lng === undefined) && coordObj.coordinates) {
-      if (Array.isArray(coordObj.coordinates) && coordObj.coordinates.length >= 2) {
-        lng = coordObj.coordinates[0];
-        lat = coordObj.coordinates[1];
-      }
-    }
-    
-    if (lat !== undefined && lng !== undefined) {
-      const latNum = Number(lat);
-      const lngNum = Number(lng);
-      if (!Number.isNaN(latNum) && !Number.isNaN(lngNum) && 
-          latNum >= -90 && latNum <= 90 && 
-          lngNum >= -180 && lngNum <= 180) {
-        return [latNum, lngNum];
-      }
-    }
-    return null;
-  };
-
-  const sourceCoords = useMemo(() => {
-    const extracted = extractCoordinates(state.sourceCoordinates);
-    return extracted;
-  }, [state.sourceCoordinates]);
-
-  const destinationCoords = useMemo(() => {
-    const extracted = extractCoordinates(state.destinationCoordinates);
-    return extracted;
-  }, [state.destinationCoordinates]);
+  }, [tripId]);
 
   useEffect(() => {
-    if (!navigator.geolocation) return;
+    let active = true;
 
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const coords = [position.coords.latitude, position.coords.longitude];
-        setCurrentCoords(coords);
-        setFlyTarget({ lat: coords[0], lng: coords[1] });
-      },
-      () => {
-        // Ignore: map falls back to route/source/member coordinates.
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 10000,
+    const bootstrap = async () => {
+      setBootState('loading');
+      setBootError('');
+
+      try {
+        const [status, participantsRes, locationsRes] = await Promise.all([
+          getTripStatus(tripId),
+          getParticipants(tripId),
+          getLiveLocations(tripId),
+        ]);
+        if (!active) return;
+
+        const meta = {
+          source: status.source || '',
+          destination: status.destination || '',
+          tripCode: status.tripCode || '',
+          tripMode: status.tripMode || 'group',
+          hasStarted: Boolean(status.hasStarted),
+          status: status.status || 'active',
+          hostId: status.hostId || null,
+        };
+
+        setTripMeta(meta);
+        setParticipants(participantsRes.participants || []);
+        setLiveLocations(mergeLocations(locationsRes.locations));
+        saveTripSession({ tripId, ...meta });
+
+        if (meta.status !== 'active') {
+          setEnded(true);
+          setBootState('ready');
+          return;
+        }
+
+        if (meta.tripMode === 'group' && !meta.hasStarted) {
+          navigate(`/trip/${tripId}/lobby`, { replace: true });
+          return;
+        }
+
+        setBootState('ready');
+      } catch (statusError) {
+        if (!active) return;
+        setBootError(
+          statusError.message === 'Forbidden'
+            ? 'You are not a participant in this trip.'
+            : statusError.message
+        );
+        setBootState('error');
       }
-    );
-  }, []);
+    };
+
+    bootstrap();
+
+    return () => {
+      active = false;
+    };
+  }, [tripId, navigate, reloadToken]);
+
+  useEffect(() => {
+    if (bootState !== 'ready' || ended) return;
+    saveTripSession({
+      tripId,
+      userId: currentUserId || undefined,
+      username,
+      isHost,
+      tripCode: tripMeta.tripCode,
+      source: tripMeta.source,
+      destination: tripMeta.destination,
+      tripMode: tripMeta.tripMode,
+      hasStarted: tripMeta.hasStarted,
+    });
+  }, [bootState, ended, tripId, currentUserId, username, isHost, tripMeta]);
 
   useEffect(() => {
     const timer = setInterval(() => {
       setNowMs(Date.now());
-    }, 10000);
+    }, 1000);
 
     return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
+    if (bootState !== 'ready') return undefined;
+
     let mounted = true;
 
-    const fetchData = async () => {
-      try {
-        const [participantsRes, locationsRes] = await Promise.all([
-          getParticipants(tripId),
-          getLiveLocations(tripId),
-        ]);
-
-        if (!mounted) return;
-        setParticipants(participantsRes.participants || []);
-        const uniqueLocations = Object.values(
-          (locationsRes.locations || []).reduce((acc, entry) => {
-            const key = String(entry.userId);
-            acc[key] = { ...(acc[key] || {}), ...entry };
-            return acc;
-          }, {})
-        );
-        setLiveLocations(uniqueLocations);
-      } catch (fetchError) {
-        if (!mounted) return;
-        setError(fetchError.message);
-      }
-    };
-
-    fetchData();
-
-    return () => {
-      mounted = false;
-    };
-  }, [tripId]);
-
-  useEffect(() => {
-    let active = true;
-    let timer;
-
-    const refreshParticipants = async () => {
-      try {
-        const data = await getParticipants(tripId);
-        if (active) setParticipants(data.participants || []);
-      } catch {
-        // ignore refresh errors
-      }
-    };
-
-    refreshParticipants();
-    timer = setInterval(refreshParticipants, 5000);
-
-    return () => {
-      active = false;
-      if (timer) clearInterval(timer);
-    };
-  }, [tripId]);
-
-  useEffect(() => {
-    let active = true;
-    let timer;
-
-    const refreshStatus = async () => {
-      try {
-        const status = await getTripStatus(tripId);
-        if (!active) return;
-        if (status.status && status.status !== 'active') {
-          setError('Trip has ended.');
-          navigate('/', { replace: true });
-        }
-      } catch {
-        // ignore status refresh errors
-      }
-    };
-
-    refreshStatus();
-    timer = setInterval(refreshStatus, 10000);
-
-    return () => {
-      active = false;
-      if (timer) clearInterval(timer);
-    };
-  }, [tripId, navigate]);
-
-  // Auto-geocode locations if coordinates are missing but location names are provided
-  const [autoGeocodedSource, setAutoGeocodedSource] = useState(null);
-  const [autoGeocodedDest, setAutoGeocodedDest] = useState(null);
-
-  useEffect(() => {
-    let isMounted = true;
-
     const autoGeocode = async () => {
-      // Auto-geocode source if not provided but location name exists
-      if (!sourceCoords && source && source !== 'Starting Point' && !autoGeocodedSource) {
+      if (!explicitSourceCoords && tripMeta.source && !autoGeocodedSource) {
         try {
-          const results = await searchLocations(source);
-          if (isMounted && results && results.length > 0) {
+          const results = await searchLocations(tripMeta.source);
+          if (mounted && results?.length) {
             const coords = extractCoordinates({ lat: results[0].lat, lon: results[0].lon });
-            if (coords) {
-              setAutoGeocodedSource(coords);
-            }
+            if (coords) setAutoGeocodedSource(coords);
           }
-        } catch (err) {
-          console.warn('Could not auto-geocode source location:', err);
+        } catch {
+          // The route can still render from the stored location name.
         }
       }
 
-      // Auto-geocode destination if not provided but location name exists
-      if (!destinationCoords && destination && destination !== 'Destination' && !autoGeocodedDest) {
+      if (!explicitDestinationCoords && tripMeta.destination && !autoGeocodedDest) {
         try {
-          const results = await searchLocations(destination);
-          if (isMounted && results && results.length > 0) {
+          const results = await searchLocations(tripMeta.destination);
+          if (mounted && results?.length) {
             const coords = extractCoordinates({ lat: results[0].lat, lon: results[0].lon });
-            if (coords) {
-              setAutoGeocodedDest(coords);
-            }
+            if (coords) setAutoGeocodedDest(coords);
           }
-        } catch (err) {
-          console.warn('Could not auto-geocode destination location:', err);
+        } catch {
+          // The route can still render from the stored location name.
         }
       }
     };
@@ -349,25 +377,28 @@ function TripLivePage() {
     autoGeocode();
 
     return () => {
-      isMounted = false;
+      mounted = false;
     };
-  }, [source, destination, sourceCoords, destinationCoords, autoGeocodedSource, autoGeocodedDest]);
-
-  // Use auto-geocoded coordinates if explicit coordinates are not available
-  const finalSourceCoords = sourceCoords || autoGeocodedSource;
-  const finalDestinationCoords = destinationCoords || autoGeocodedDest;
+  }, [
+    bootState,
+    tripMeta.source,
+    tripMeta.destination,
+    explicitSourceCoords,
+    explicitDestinationCoords,
+    autoGeocodedSource,
+    autoGeocodedDest,
+  ]);
 
   useEffect(() => {
+    if (bootState !== 'ready') return undefined;
+
     let mounted = true;
 
     const fetchOsrmRoute = async () => {
-      const fromQuery = (source || '').trim();
-      const toQuery = (destination || '').trim();
-
       const hasCoords = Array.isArray(finalSourceCoords) && Array.isArray(finalDestinationCoords);
 
-      if (!hasCoords && (!fromQuery || !toQuery || fromQuery === 'Starting Point' || toQuery === 'Destination')) {
-        if (mounted) setOsrmRouteCoords([]);
+      if (!hasCoords && (!tripMeta.source || !tripMeta.destination)) {
+        setOsrmRouteCoords([]);
         return;
       }
 
@@ -379,7 +410,7 @@ function TripLivePage() {
               finalDestinationCoords[0],
               finalDestinationCoords[1]
             )
-          : await getRoute(fromQuery, toQuery);
+          : await getRoute(tripMeta.source, tripMeta.destination);
         const geometryCoords = routeData?.geometry?.coordinates;
 
         if (!mounted) return;
@@ -409,152 +440,187 @@ function TripLivePage() {
     return () => {
       mounted = false;
     };
-  }, [source, destination, finalSourceCoords, finalDestinationCoords]);
+  }, [bootState, tripMeta.source, tripMeta.destination, finalSourceCoords, finalDestinationCoords]);
 
-  // Performance: Track last update time and pending updates for throttling
-  const lastUpdateTimeRef = useRef(0);
-  const pendingUpdatesRef = useRef(new Map());
-  const updateBatchTimerRef = useRef(null);
-
-  // Performance: Process batched updates every 5 seconds
-  const processPendingUpdates = () => {
-    if (pendingUpdatesRef.current.size === 0) return;
-
-    setLiveLocations((prev) => {
-      const updates = Array.from(pendingUpdatesRef.current.values());
-      const cloned = [...prev];
-
-      updates.forEach((payload) => {
-        const index = cloned.findIndex((item) => String(item.userId) === String(payload.userId));
-        if (index === -1) {
-          cloned.push(payload);
-        } else {
-          cloned[index] = {
-            ...cloned[index],
-            ...payload,
-          };
-        }
-      });
-
-      pendingUpdatesRef.current.clear();
-      return cloned;
-    });
-  };
-
-  // Mark stale locations offline if no update in ~25s
   useEffect(() => {
-    const timer = setInterval(() => {
-      setLiveLocations((prev) => prev.map((entry) => {
-        const last = entry.lastLocationUpdate ? new Date(entry.lastLocationUpdate) : null;
-        const online = last ? Date.now() - last.getTime() <= 25000 : true;
-        return { ...entry, online };
-      }));
+    if (bootState !== 'ready' || ended || connectionState === 'blocked') return undefined;
+    let active = true;
+    let timer;
+    let running = false;
+    const poll = async () => {
+      if (!active || running) return;
+      running = true;
+      try { if (!document.hidden) await refreshLiveData(); }
+      finally { running = false; }
+      if (active) timer = setTimeout(poll, 10000);
+    };
+    const resume = () => {
+      if (!document.hidden) { clearTimeout(timer); void poll(); }
+    };
+    timer = setTimeout(poll, 10000);
+    document.addEventListener('visibilitychange', resume);
+    return () => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', resume); };
+  }, [bootState, ended, connectionState, refreshLiveData]);
+
+  useEffect(() => {
+    if (bootState !== 'ready' || ended) return undefined;
+
+    const timer = setInterval(async () => {
+      try {
+        const status = await getTripStatus(tripId);
+
+        if (status.status && status.status !== 'active') {
+          setEnded(true);
+          return;
+        }
+
+        setTripMeta((previous) => ({
+          ...previous,
+          source: status.source || previous.source,
+          destination: status.destination || previous.destination,
+          tripCode: status.tripCode || previous.tripCode,
+          tripMode: status.tripMode || previous.tripMode,
+          hasStarted: Boolean(status.hasStarted),
+          hostId: status.hostId || previous.hostId,
+        }));
+      } catch {
+        // Retry on the next tick.
+      }
     }, 10000);
 
     return () => clearInterval(timer);
-  }, []);
+  }, [bootState, ended, tripId]);
 
   useEffect(() => {
+    if (bootState !== 'ready' || ended) return undefined;
+
     const socket = createSocket();
     socketRef.current = socket;
-    socket.emit('join-trip-room', tripId);
 
-    socket.on('participants-updated', (payload) => {
+    const unbindConnection = bindTripConnection(socket, {
+      tripId, onReady: refreshLiveData, onState: setConnectionState, onError: setTelemetryError,
+    });
+    const handleParticipants = (payload) => {
       if (!payload?.participants) return;
-      setParticipants(payload.participants || []);
-    });
+      const activeIds = new Set(payload.participants.map((member) => String(member.userId)));
+      setParticipants(payload.participants);
+      setLiveLocations((previous) => previous.filter((entry) => activeIds.has(String(entry.userId))));
+    };
+    const handleTripEnded = () => {
+      setEnded(true);
+    };
+    const handleLocation = (payload) => {
+      if (!payload?.userId) return;
+      const coords = normalizeLocation(payload);
+      if (!coords) return;
 
-    socket.on('trip-ended', (payload) => {
-      if (!payload?.tripId) return;
-      setError('Trip has ended.');
-      navigate('/', { replace: true });
-    });
-
-    // Performance: Throttle updates to 5-second intervals, batch rapid updates
-    socket.on('receive-location', (payload) => {
-      const now = Date.now();
-      pendingUpdatesRef.current.set(String(payload.userId), {
+      const incoming = {
         ...payload,
+        location: { lat: coords[0], lng: coords[1] },
         online: true,
         lastLocationUpdate: payload.timestamp || new Date().toISOString(),
-      });
+      };
 
-      // If enough time has passed, process updates immediately
-      if (now - lastUpdateTimeRef.current >= 5000) {
-        lastUpdateTimeRef.current = now;
-        processPendingUpdates();
-      } else if (!updateBatchTimerRef.current) {
-        // Schedule batch update for next window
-        updateBatchTimerRef.current = setTimeout(() => {
-          lastUpdateTimeRef.current = Date.now();
-          processPendingUpdates();
-          updateBatchTimerRef.current = null;
-        }, Math.max(0, 5000 - (now - lastUpdateTimeRef.current)));
-      }
-    });
+      setLiveLocations((previous) => mergeLocations([...previous, incoming]));
+    };
+
+    socket.on('participants-updated', handleParticipants);
+    socket.on('trip-ended', handleTripEnded);
+    socket.on('receive-location', handleLocation);
 
     return () => {
-      if (updateBatchTimerRef.current) {
-        clearTimeout(updateBatchTimerRef.current);
-      }
-      socket.off('participants-updated');
-      socket.off('trip-ended');
-      socketRef.current = null;
+      unbindConnection();
+      socket.off('participants-updated', handleParticipants);
+      socket.off('trip-ended', handleTripEnded);
+      socket.off('receive-location', handleLocation);
       socket.disconnect();
+      socketRef.current = null;
     };
-  }, [tripId]);
+  }, [bootState, ended, tripId, refreshLiveData]);
 
-  useEffect(() => {
-    if (!state.userId || !tripId || !navigator.geolocation) return;
+  const publishLocation = useCallback(
+    async (position) => {
+      if (!currentUserId || ended || connectionState === 'blocked' || sendingLocationRef.current) return;
 
-    const publishLocation = async (position) => {
       const now = Date.now();
-      if (now - lastLocationSentAtRef.current < 5000) return;
-
+      if (now - lastLocationSentAtRef.current < SEND_INTERVAL_MS) return;
       lastLocationSentAtRef.current = now;
+      sendingLocationRef.current = true;
 
       const payload = {
-        userId: state.userId,
         lat: position.coords.latitude,
         lng: position.coords.longitude,
-        speed: Number(position.coords.speed || 0),
-        heading: Number(position.coords.heading || 0),
+        speed: Math.max(0, Number.isFinite(position.coords.speed) ? position.coords.speed * 3.6 : 0),
+        heading: Number.isFinite(position.coords.heading) ? position.coords.heading : 0,
+        observedAt: Math.trunc(position.timestamp),
       };
 
       try {
-        await updateLocation(tripId, payload);
+        const socket = socketRef.current;
+        if (socket?.connected && socket.convoyJoined) {
+          const result = await socket.timeout(16000).emitWithAck('send-location', { tripId, ...payload });
+          if (!result?.ok) throw new Error(result?.error || 'Location was not confirmed');
+        } else {
+          await updateLocation(tripId, payload);
+        }
+        if (!socketRef.current?.convoyBlocked) setTelemetryError('');
       } catch {
-        // Ignore transient write failures; next update retries.
+        if (!socketRef.current?.convoyBlocked) setTelemetryError('Your latest location was not confirmed. Sharing will retry with the next GPS update.');
+      } finally {
+        sendingLocationRef.current = false;
       }
+    },
+    [currentUserId, ended, tripId, connectionState]
+  );
 
-      if (socketRef.current) {
-        socketRef.current.emit('send-location', {
-          tripId,
-          userId: state.userId,
-          latitude: payload.lat,
-          longitude: payload.lng,
-          speed: payload.speed,
-          heading: payload.heading,
-        });
+  useEffect(() => {
+    if (ended || bootState !== 'ready' || !currentUserId) return undefined;
+    if (!navigator.geolocation || !window.isSecureContext) return undefined;
+
+    let active = true;
+    let sampling = false;
+    const accept = (position) => {
+      if (!active) return;
+      const coords = normalizeLocation({ lat: position.coords.latitude, lng: position.coords.longitude });
+      if (!coords || !Number.isFinite(position.timestamp) || Date.now() - position.timestamp > 10000 || position.timestamp > Date.now() + 5000) {
+        setGeoState('unavailable');
+        return;
       }
+      setGpsAccuracy(Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : null);
+      setCurrentCoords(coords);
+      setGeoState('ok');
+      void publishLocation(position);
     };
-
-    const watchId = navigator.geolocation.watchPosition(
-      publishLocation,
-      () => {
-        // If permission is denied, map still shows other users.
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 5000,
-        timeout: 12000,
-      }
-    );
-
+    const failure = (geoError) => {
+      if (active) setGeoState(geoError.code === 1 ? 'denied' : 'unavailable');
+    };
+    const options = { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 };
+    const watchId = navigator.geolocation.watchPosition(accept, failure, options);
+    // Request a fresh fix even when stationary. Do not re-stamp cached coordinates.
+    const sample = () => {
+      if (!active || sampling || document.hidden) return;
+      sampling = true;
+      navigator.geolocation.getCurrentPosition(
+        (position) => { sampling = false; accept(position); },
+        (error) => { sampling = false; failure(error); }, options
+      );
+    };
+    const timer = setInterval(sample, 10000);
+    document.addEventListener('visibilitychange', sample);
     return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', sample);
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [state.userId, tripId]);
+  }, [ended, bootState, currentUserId, publishLocation]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    []
+  );
 
   const members = useMemo(() => {
     const memberById = new Map();
@@ -569,8 +635,8 @@ function TripLivePage() {
         speed: 0,
         coords: null,
         color: null,
-        isYou: state.userId && String(state.userId) === id,
-        isOnline: true,
+        isYou: currentUserId && String(currentUserId) === id,
+        isOnline: false,
         lastLocationUpdate: null,
       });
     });
@@ -582,21 +648,17 @@ function TripLivePage() {
         username: locationData.username || `Member ${memberById.size + 1}`,
         vehicle: locationData.vehicle || null,
         isHost: Boolean(locationData.isHost),
-        isYou: state.userId && String(state.userId) === id,
+        isYou: currentUserId && String(currentUserId) === id,
       };
 
       const coords = normalizeLocation(locationData);
-      const lastUpdate = locationData.lastLocationUpdate ? new Date(locationData.lastLocationUpdate) : null;
-      const onlineFromServer = typeof locationData.online === 'boolean' ? locationData.online : null;
-      const onlineByTimestamp = lastUpdate ? nowMs - lastUpdate.getTime() <= 25000 : true;
-
       memberById.set(id, {
         ...base,
         vehicle: base.vehicle || locationData.vehicle || null,
         speed: locationData.speed ?? base.speed ?? 0,
         coords,
         color: base.color,
-        isOnline: onlineFromServer ?? onlineByTimestamp,
+        isOnline: isLocationFresh(locationData, nowMs),
         lastLocationUpdate: locationData.lastLocationUpdate || null,
       });
     });
@@ -607,37 +669,24 @@ function TripLivePage() {
       ...member,
       color: member.color || MEMBER_COLORS[index % MEMBER_COLORS.length],
     }));
-  }, [participants, liveLocations, state.userId, nowMs]);
+  }, [participants, liveLocations, currentUserId, nowMs]);
 
-  const me = useMemo(() => members.find((member) => member.isYou) || members[0] || null, [members]);
-
-  // Debug: log which coordinates are used for map center
-  useEffect(() => {
-    // eslint-disable-next-line no-console
-    console.debug('Map center source:', { currentCoords, meCoords: me?.coords, routeCenter, finalSourceCoords, finalDestinationCoords });
-  }, [currentCoords, me?.coords, routeCenter, finalSourceCoords, finalDestinationCoords]);
+  const me = useMemo(() => members.find((member) => member.isYou) || null, [members]);
 
   const mapCenter = useMemo(() => {
-    // Priority 1: Current user's location (highest priority)
     if (currentCoords) return currentCoords;
-    // Priority 2: My location from other members
     if (me?.coords) return me.coords;
-    // Priority 3: Center of route if available
     if (routeCenter) return routeCenter;
-    // Priority 4: Center between source and destination
     if (finalSourceCoords && finalDestinationCoords) {
       return [
         (finalSourceCoords[0] + finalDestinationCoords[0]) / 2,
         (finalSourceCoords[1] + finalDestinationCoords[1]) / 2,
       ];
     }
-    // Priority 5: Source or destination if one exists
     if (finalSourceCoords) return finalSourceCoords;
     if (finalDestinationCoords) return finalDestinationCoords;
-    // Priority 6: First member's known location
     const firstKnown = members.find((member) => member.coords)?.coords;
     if (firstKnown) return firstKnown;
-    // Fallback: Mumbai (should rarely reach here now)
     return DEFAULT_CENTER;
   }, [me, members, finalSourceCoords, finalDestinationCoords, routeCenter, currentCoords]);
 
@@ -657,7 +706,6 @@ function TripLivePage() {
   const topSourceMarker = routeCoords[0] || null;
   const topDestinationMarker = routeCoords[routeCoords.length - 1] || null;
 
-  // Use actual trip coordinates if available (explicit or auto-geocoded)
   const actualSourceMarker = finalSourceCoords || topSourceMarker;
   const actualDestinationMarker = finalDestinationCoords || topDestinationMarker;
 
@@ -666,48 +714,33 @@ function TripLivePage() {
     [members]
   );
 
-  const markerMembers = useMemo(() => {
-    const base = actualSourceMarker || mapCenter || DEFAULT_CENTER;
-
-    return members.map((member, index) => {
-      if (Array.isArray(member.coords) && member.coords.length === 2) {
-        return {
-          ...member,
-          markerCoords: member.coords,
-          isPlaceholder: false,
-        };
-      }
-
-      const angle = (index / Math.max(1, members.length)) * Math.PI * 2;
-      const radius = 0.0012;
-
-      return {
-        ...member,
-        markerCoords: [
-          base[0] + radius * Math.cos(angle),
-          base[1] + radius * Math.sin(angle),
-        ],
-        isPlaceholder: true,
-      };
-    });
-  }, [members, actualSourceMarker, mapCenter]);
-
-  const isSoloTrip = tripMode === 'solo';
-  const showCopyButton = !isSoloTrip && Boolean(tripCode);
+  const isSoloTrip = tripMeta.tripMode === 'solo';
+  const showTripCode = !isSoloTrip && Boolean(tripMeta.tripCode);
   const memberCount = isSoloTrip ? Math.max(members.length, 1) : members.length;
+  const sourceLabel = tripMeta.source || 'Starting Point';
+  const destinationLabel = tripMeta.destination || 'Destination';
 
   const handleCopy = async () => {
-    await navigator.clipboard.writeText(tripCode);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    if (!tripMeta.tripCode) return;
+
+    try {
+      await navigator.clipboard.writeText(tripMeta.tripCode);
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setError('Could not copy the trip code.');
+    }
   };
 
   const handleShare = async () => {
+    if (!tripMeta.tripCode) return;
+
     if (navigator.share) {
       try {
         await navigator.share({
           title: 'Convoy Trip',
-          text: `Join my trip with code ${tripCode}`,
+          text: `Join my trip with code ${tripMeta.tripCode}`,
         });
         return;
       } catch {
@@ -725,15 +758,14 @@ function TripLivePage() {
     }
 
     try {
-      await endTrip(tripId, { userId: state.userId });
-      navigate('/', { replace: true });
+      await endTrip(tripId);
+      setEnded(true);
     } catch (endError) {
       setError(endError.message);
     }
   };
 
   const centerOnMe = () => {
-    // Prefer actual device location if available, otherwise use member coords
     if (currentCoords) {
       setFlyTarget({ lat: currentCoords[0], lng: currentCoords[1] });
       return;
@@ -744,53 +776,51 @@ function TripLivePage() {
     }
   };
 
-  // Performance: Multi-user marker clustering - offset nearby markers to prevent overlap
-  const getMarkerOffset = useMemo(() => {
-    const clusterThreshold = 0.005; // ~500m at equator
-    const clusters = [];
-    const processedIndices = new Set();
+  if (bootState === 'loading') {
+    return (
+      <main className="trip-page">
+        <div className="trip-page__state" role="status" aria-live="polite">
+          <div className="trip-page__state-card">
+            <h1>Loading trip…</h1>
+            <p>Restoring the route, members, and live positions.</p>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
-    membersWithCoords.forEach((member, idx) => {
-      if (processedIndices.has(idx)) return;
+  if (bootState === 'error') {
+    return (
+      <main className="trip-page">
+        <div className="trip-page__state" role="alert">
+          <div className="trip-page__state-card">
+            <h1>Unable to load this trip</h1>
+            <p>{bootError || 'Check your connection and try again.'}</p>
+            <div className="trip-page__state-actions">
+              <button
+                type="button"
+                className="trip-page__state-button"
+                onClick={() => setReloadToken((current) => current + 1)}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                className="trip-page__state-button trip-page__state-button--ghost"
+                onClick={() => navigate('/')}
+              >
+                Back to home
+              </button>
+            </div>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
-      const cluster = [member];
-      processedIndices.add(idx);
-
-      membersWithCoords.forEach((other, otherIdx) => {
-        if (idx === otherIdx || processedIndices.has(otherIdx)) return;
-
-        const latDiff = Math.abs(member.coords[0] - other.coords[0]);
-        const lngDiff = Math.abs(member.coords[1] - other.coords[1]);
-
-        if (latDiff < clusterThreshold && lngDiff < clusterThreshold) {
-          cluster.push(other);
-          processedIndices.add(otherIdx);
-        }
-      });
-
-      clusters.push(cluster);
-    });
-
-    // Apply offset pattern for clustered markers
-    const offsets = new Map();
-    clusters.forEach((cluster) => {
-      if (cluster.length === 1) {
-        offsets.set(cluster[0].userId, [0, 0]);
-      } else {
-        const baseCoords = cluster[0].coords;
-        const offsetDistance = 0.0008; // ~80m spacing between offset markers
-
-        cluster.forEach((member, idx) => {
-          const angle = (idx / cluster.length) * Math.PI * 2;
-          const offsetLat = baseCoords[0] + offsetDistance * Math.cos(angle);
-          const offsetLng = baseCoords[1] + offsetDistance * Math.sin(angle);
-          offsets.set(member.userId, [offsetLat, offsetLng]);
-        });
-      }
-    });
-
-    return (memberId) => offsets.get(memberId) || [0, 0];
-  }, [membersWithCoords]);
+  const showConnectionBanner = connectionState === 'reconnecting' || connectionState === 'connecting';
+  const showGeolocationBanner = geoState !== 'ok';
+  const showAccuracyBanner = geoState === 'ok' && gpsAccuracy > 100;
 
   return (
     <main className="trip-page">
@@ -801,11 +831,8 @@ function TripLivePage() {
         className="trip-page__map"
       >
         <TileLayer
-          attribution='&copy; <a href="https://carto.com/">CARTO</a>'
-          url={mapTheme === 'dark' 
-            ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-            : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png"
-          }
+          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
         {routeCoords.length >= 2 ? (
           <Polyline
@@ -815,50 +842,28 @@ function TripLivePage() {
         ) : null}
         {actualSourceMarker ? (
           <Marker position={actualSourceMarker} icon={createPinIcon('#22c55e', 'From')}>
-          <Popup className="trip-page__location-popup">
-            <div style={{ fontSize: '12px', fontWeight: 600 }}>Starting Point</div>
-            <div style={{ fontSize: '11px', color: '#666', marginTop: '2px' }}>{source}</div>
-            <div style={{ fontSize: '10px', color: '#999', marginTop: '4px' }}>
-              {actualSourceMarker[0].toFixed(4)}, {actualSourceMarker[1].toFixed(4)}
-            </div>
-          </Popup>
+            <Popup className="trip-page__location-popup">
+              <div style={{ fontSize: '12px', fontWeight: 600 }}>Starting Point</div>
+              <div style={{ fontSize: '11px', color: '#666', marginTop: '2px' }}>{sourceLabel}</div>
+              <div style={{ fontSize: '10px', color: '#999', marginTop: '4px' }}>
+                {actualSourceMarker[0].toFixed(4)}, {actualSourceMarker[1].toFixed(4)}
+              </div>
+            </Popup>
           </Marker>
         ) : null}
         {actualDestinationMarker ? (
           <Marker position={actualDestinationMarker} icon={createPinIcon('#ef4444', 'To')}>
-          <Popup className="trip-page__location-popup">
-            <div style={{ fontSize: '12px', fontWeight: 600 }}>Destination</div>
-            <div style={{ fontSize: '11px', color: '#666', marginTop: '2px' }}>{destination}</div>
-            <div style={{ fontSize: '10px', color: '#999', marginTop: '4px' }}>
-              {actualDestinationMarker[0].toFixed(4)}, {actualDestinationMarker[1].toFixed(4)}
-            </div>
-          </Popup>
+            <Popup className="trip-page__location-popup">
+              <div style={{ fontSize: '12px', fontWeight: 600 }}>Destination</div>
+              <div style={{ fontSize: '11px', color: '#666', marginTop: '2px' }}>{destinationLabel}</div>
+              <div style={{ fontSize: '10px', color: '#999', marginTop: '4px' }}>
+                {actualDestinationMarker[0].toFixed(4)}, {actualDestinationMarker[1].toFixed(4)}
+              </div>
+            </Popup>
           </Marker>
         ) : null}
 
-        {markerMembers.map((member) => {
-          const hasLiveCoords = !member.isPlaceholder;
-          const offset = hasLiveCoords ? getMarkerOffset(member.userId) : [0, 0];
-          const displayCoords = [member.markerCoords[0] + offset[0], member.markerCoords[1] + offset[1]];
-          const markerColor = member.isOnline ? member.color : '#9ca3af';
-          return (
-            <Marker
-              key={member.userId}
-              position={displayCoords}
-              icon={createVehicleIcon(markerColor, member.username)}
-            >
-              <Popup>
-                <span className="trip-page__popup-name">{member.username}</span>
-                {' '}
-                -
-                {' '}
-                {member.vehicle?.type || 'vehicle'}
-                {member.isPlaceholder ? ' (waiting for live GPS)' : ''}
-                {!member.isOnline ? ' • offline' : ''}
-              </Popup>
-            </Marker>
-          );
-        })}
+        {membersWithCoords.map((member) => <VehicleMarker key={member.userId} member={member} />)}
 
         {flyTarget ? <FlyToTarget lat={flyTarget.lat} lng={flyTarget.lng} /> : null}
       </MapContainer>
@@ -869,6 +874,7 @@ function TripLivePage() {
             type="button"
             className="trip-page__back"
             onClick={() => navigate('/')}
+            aria-label="Back to home"
           >
             <ArrowLeft size={18} />
           </button>
@@ -876,19 +882,20 @@ function TripLivePage() {
           <div className="trip-page__trip-card">
             <div className="trip-page__trip-main">
               <div className="trip-page__route-display">
-                <span className="trip-page__location-name trip-page__location-name--source">{source}</span>
+                <span className="trip-page__location-name trip-page__location-name--source">{sourceLabel}</span>
                 <span className="trip-page__route-arrow">→</span>
-                <span className="trip-page__location-name trip-page__location-name--destination">{destination}</span>
+                <span className="trip-page__location-name trip-page__location-name--destination">{destinationLabel}</span>
               </div>
 
-              {showCopyButton ? (
+              {showTripCode ? (
                 <div className="trip-page__trip-code-row">
-                  <span className="trip-page__trip-code">{tripCode}</span>
+                  <span className="trip-page__trip-code">{tripMeta.tripCode}</span>
                   <button
                     type="button"
                     className="trip-page__icon-button"
                     onClick={handleCopy}
                     title="Copy trip code"
+                    aria-label={copied ? 'Trip code copied' : 'Copy trip code'}
                   >
                     {copied ? <Check size={12} /> : <Copy size={12} />}
                   </button>
@@ -896,8 +903,8 @@ function TripLivePage() {
               ) : null}
             </div>
 
-            <div className="trip-page__count-badge">
-              <Users size={13} />
+            <div className="trip-page__count-badge" role="status" aria-label={`${memberCount} participants`}>
+              <Users size={13} aria-hidden="true" />
               <span>{memberCount}</span>
             </div>
           </div>
@@ -907,26 +914,64 @@ function TripLivePage() {
             className="trip-page__theme-toggle"
             onClick={() => setMapTheme(mapTheme === 'dark' ? 'light' : 'dark')}
             title={`Switch to ${mapTheme === 'dark' ? 'light' : 'dark'} theme`}
+            aria-label={`Switch to ${mapTheme === 'dark' ? 'light' : 'dark'} map theme`}
           >
             {mapTheme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
           </button>
         </div>
+
+        {showConnectionBanner || showGeolocationBanner || showAccuracyBanner || telemetryError ? (
+          <div className="trip-page__banners">
+            {telemetryError ? (
+              <p className="trip-page__banner trip-page__banner--warning" role="alert">
+                <WifiOff size={14} aria-hidden="true" />
+                <span>{telemetryError}</span>
+              </p>
+            ) : null}
+            {showConnectionBanner ? (
+              <p className="trip-page__banner trip-page__banner--warning" role="status" aria-live="polite">
+                <WifiOff size={14} aria-hidden="true" />
+                <span>Connecting to live updates… Locations may be delayed.</span>
+              </p>
+            ) : null}
+            {showAccuracyBanner ? (
+              <p className="trip-page__banner trip-page__banner--warning" role="status">
+                <MapPinOff size={14} aria-hidden="true" />
+                <span>GPS accuracy is about {Math.round(gpsAccuracy)} m. Your position may be imprecise.</span>
+              </p>
+            ) : null}
+            {showGeolocationBanner ? (
+              <p className="trip-page__banner trip-page__banner--warning" role="status" aria-live="polite">
+                <MapPinOff size={14} aria-hidden="true" />
+                <span>
+                  {geoState === 'unknown' ? 'Waiting for your GPS location…' : geoState === 'denied'
+                    ? 'Location access is blocked, so your convoy can’t see you. Allow location for this site in your browser settings, then reload.'
+                    : 'Location isn’t available on this device, so your convoy can’t see you on the map.'}
+                </span>
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <div className={`trip-page__sheet-wrap ${sheetOpen ? 'trip-page__sheet-wrap--open' : ''}`}>
         <div className="trip-page__fab-row">
+          {showTripCode ? (
+            <div className="trip-page__fab-item">
+              <FloatingButton icon={<Share2 size={18} />} label="Share trip" onClick={handleShare} />
+              <span className="trip-page__fab-label">Share</span>
+            </div>
+          ) : null}
           <div className="trip-page__fab-item">
-            <FloatingButton icon={<Share2 size={18} />} label="Share" onClick={handleShare} />
-            <span className="trip-page__fab-label">Share</span>
-          </div>
-          <div className="trip-page__fab-item">
-            <FloatingButton icon={<Crosshair size={18} />} label="Center" onClick={centerOnMe} />
+            <FloatingButton icon={<Crosshair size={18} />} label="Center on my location" onClick={centerOnMe} />
             <span className="trip-page__fab-label">Center</span>
           </div>
-          <div className="trip-page__fab-item">
-            <FloatingButton icon={<Power size={18} />} label="End Trip" onClick={handleEndTrip} variant="destructive" />
-            <span className="trip-page__fab-label">End</span>
-          </div>
+          {isHost ? (
+            <div className="trip-page__fab-item">
+              <FloatingButton icon={<Power size={18} />} label="End trip" onClick={handleEndTrip} variant="destructive" />
+              <span className="trip-page__fab-label">End</span>
+            </div>
+          ) : null}
         </div>
 
         <div className="trip-page__sheet">
@@ -934,6 +979,7 @@ function TripLivePage() {
             type="button"
             className="trip-page__sheet-toggle"
             onClick={() => setSheetOpen((current) => !current)}
+            aria-expanded={sheetOpen}
           >
             <div className="trip-page__sheet-handle" />
             <div className="trip-page__sheet-label">
@@ -943,12 +989,12 @@ function TripLivePage() {
           </button>
 
           <div className="trip-page__sheet-body">
-            {error ? <p className="error trip-page__error">{error}</p> : null}
+            {error ? <p className="error trip-page__error" role="alert">{error}</p> : null}
 
             <div className="trip-page__members">
               {members.map((member, index) => {
                 const distance = me?.coords && member.coords ? haversineKm(me.coords, member.coords) : null;
-                const distanceLabel = member.isYou ? 'You' : distance === null ? (member.isOnline ? 'Live' : 'Offline') : `${distance} km`;
+                const distanceLabel = !member.coords ? 'Waiting for GPS' : !member.isOnline ? 'Last known' : member.isYou ? 'You' : distance === null ? 'Location available' : `${distance} km`;
                 const canCenterMember = Array.isArray(member.coords) && member.coords.length === 2;
 
                 return (
@@ -963,7 +1009,7 @@ function TripLivePage() {
                     }}
                   >
                     <div className="trip-page__avatar" style={{ backgroundColor: member.color }}>
-                      {member.username.charAt(0).toUpperCase()}
+                      {(member.username || 'Member').charAt(0).toUpperCase()}
                     </div>
 
                     <div className="trip-page__member-info">
@@ -986,13 +1032,13 @@ function TripLivePage() {
                     <div className="trip-page__member-distance">
                       <p className="trip-page__member-distance-value">{distanceLabel}</p>
                       <p className="trip-page__member-distance-subtext">
-                        {member.isYou ? `${member.speed ?? 0} km/h` : member.isOnline ? 'away' : 'stale'}
+                        {!member.coords ? 'No location yet' : !member.isOnline ? 'Location is stale' : member.isYou ? `${member.speed ?? 0} km/h` : 'away'}
                       </p>
                     </div>
 
                     <div className="trip-page__live-indicator">
-                      <div className="trip-page__live-indicator-ping" style={{ backgroundColor: member.color }} />
-                      <div className="trip-page__live-indicator-dot" style={{ backgroundColor: member.color }} />
+                      {member.isOnline ? <div className="trip-page__live-indicator-ping" style={{ backgroundColor: member.color }} /> : null}
+                      <div className="trip-page__live-indicator-dot" style={{ backgroundColor: member.isOnline ? member.color : '#9ca3af' }} />
                     </div>
                   </button>
                 );
@@ -1001,6 +1047,23 @@ function TripLivePage() {
           </div>
         </div>
       </div>
+
+      {ended ? (
+        <div className="trip-page__ended" role="alert">
+          <div className="trip-page__ended-card">
+            <Power size={22} aria-hidden="true" />
+            <h2>This trip has ended</h2>
+            <p>The host ended this trip. Live locations have stopped updating.</p>
+            <button
+              type="button"
+              className="trip-page__ended-button"
+              onClick={() => navigate('/', { replace: true })}
+            >
+              Back to home
+            </button>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }

@@ -1,230 +1,323 @@
-import "dotenv/config";
-import express from "express";
-import { createServer } from 'http';
+import 'dotenv/config';
+import express from 'express';
+import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import { Server } from 'socket.io';
-import cors from "cors";
-import { OAuth2Client } from 'google-auth-library';
-import connectDB from "./config/db.js";
-import mapRoutes from "./routes/map.routes.js";
-import userRoutes from "./routes/user.routes.js";
+import { initializeRealtime, assertRealtimeReady, realtimeReady, drainRealtime, beginTripOperation } from './services/realtime.js';
+import cors from 'cors';
+import mongoose from 'mongoose';
+import connectDB from './config/db.js';
+import mapRoutes from './routes/map.routes.js';
+import userRoutes from './routes/user.routes.js';
 import tripRoutes from './routes/trip.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import sessionRoutes from './routes/session.routes.js';
 import { requestLogger, logger } from './utils/logger.js';
-import { cleanupUserOnDisconnect } from './controllers/location.controller.js';
+import { ingestLocation, shutdownLocationQueue } from './controllers/location.controller.js';
 import { generalApiLimiter } from './middleware/rateLimit.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
+import { verifyCredential, extractCredential, assertCredentialActive } from './middleware/auth.middleware.js';
+import { validateTripId, ValidationError } from './utils/validation.js';
+import { getRedisClient } from './utils/redisClient.js';
 import User from './models/user.model.js';
+import Trip from './models/trip.model.js';
+import { configureDns } from './utils/dns.js';
 
-const app = express();
-app.set('trust proxy', 1);
+const allowedOrigins = new Set([
+  ...(process.env.NODE_ENV === 'production' ? [] : ['http://localhost:3000', 'http://localhost:5173', 'http://localhost:9080']),
+  process.env.FRONTEND_URL,
+].filter(Boolean));
 
-const httpServer = createServer(app);
-
-// CORS configuration - restrict to specific domains
-const allowedOrigins = [
-  'http://localhost:3000',
-  'http://localhost:5173', // Vite dev server
-  'http://localhost:9080',
-  process.env.FRONTEND_URL || 'http://localhost:3000',
-].filter(Boolean);
-
-const io = new Server(httpServer, {
-  cors: {
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
-        callback(null, true);
-      } else {
-        logger.warn('CORS blocked origin', { origin });
-        callback(new Error('Not allowed by CORS'));
-      }
-    },
-    methods: ["GET", "POST"],
-    credentials: true,
-  }
-});
-
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-
-io.use(async (socket, next) => {
-  try {
-    const token =
-      socket.handshake.auth?.token ||
-      socket.handshake.headers?.authorization?.split(' ')[1];
-
-    if (!token) {
-      return next(new Error('Unauthorized'));
-    }
-
-    const ticket = await googleClient.verifyIdToken({
-      idToken: token,
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
-    const payload = ticket.getPayload();
-
-    if (!payload?.sub) {
-      return next(new Error('Unauthorized'));
-    }
-
-    socket.data.googleId = payload.sub;
-    return next();
-  } catch (error) {
-    return next(new Error('Unauthorized'));
-  }
-});
-
-app.set('io', io);
-
-// CORS middleware
-app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true);
-    } else {
-      logger.warn('CORS blocked origin', { origin });
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
-  credentials: true,
-}));
-
-app.use(express.json());
-app.use(requestLogger);
-app.use(generalApiLimiter);
-
-connectDB();
-
-app.use('/api/auth', authRoutes);
-app.use("/api", mapRoutes);
-app.use('/api/users', userRoutes);
-app.use('/api/trips', tripRoutes);
-app.use('/api/sessions', sessionRoutes);
-
-app.get("/healthz", (_req, res) => {
-  res.json({ status: "ok" });
-});
-
-app.use(errorHandler);
-
-// Socket.io Real-time Logic
-io.on('connection', (socket) => {
-  logger.info('User connected', { socketId: socket.id });
-
-  // Store user ID when they join trip room
-  let currentUserId = null;
-
-  // When a user joins a trip, put them in a dedicated 'room'
-  socket.on('join-trip-room', async (tripId) => {
-    if (!tripId || !socket.data.googleId) return;
-
-    try {
-      const user = await User.findOne({ authSub: socket.data.googleId, tripId });
-      if (!user) {
-        socket.emit('error', 'Not authorized for this trip');
-        return;
-      }
-
-      socket.join(String(tripId));
-      currentUserId = user._id;
-      logger.debug('User joined trip room', { socketId: socket.id, tripId, userId: user._id });
-    } catch (error) {
-      logger.error('Failed to join trip room', { socketId: socket.id, error: error.message });
-    }
-  });
-
-  socket.on('subscribe-lobby', async (tripId) => {
-    if (!tripId || !socket.data.googleId) return;
-
-    try {
-      const user = await User.findOne({ authSub: socket.data.googleId, tripId });
-      if (!user) {
-        socket.emit('error', 'Not authorized for this trip');
-        return;
-      }
-
-      socket.join(String(tripId));
-      logger.debug('Lobby subscribed', { socketId: socket.id, tripId });
-    } catch (error) {
-      logger.error('Failed to subscribe lobby', { socketId: socket.id, error: error.message });
-    }
-  });
-
-  // Listen for location updates from any vehicle
-  socket.on('send-location', async (data) => {
-    const { tripId, latitude, longitude, speed, heading } = data;
-
-    if (!currentUserId || !tripId) return;
-
-    // Verify user is authorized for this trip
-    try {
-      const user = await User.findOne({ _id: currentUserId, tripId });
-      if (!user) {
-        socket.emit('error', 'Not authorized for this trip');
-        return;
-      }
-    } catch (error) {
-      logger.error('Failed to verify trip membership', { error: error.message, userId: currentUserId, tripId });
-      socket.emit('error', 'Authorization verification failed');
-      return;
-    }
-
-    // Broadcast the location to EVERYONE ELSE in the same trip room
-    socket.to(tripId).emit('receive-location', {
-      userId: currentUserId,
-      latitude,
-      longitude,
-      speed,
-      heading,
-      timestamp: new Date()
-    });
-  });
-
-  // Cleanup on disconnect
-  socket.on('disconnect', () => {
-    logger.info('User disconnected', { socketId: socket.id, userId: currentUserId });
-    if (currentUserId) {
-      cleanupUserOnDisconnect(currentUserId);
-    }
-  });
-
-  // Error handling
-  socket.on('error', (error) => {
-    logger.error('Socket error', { socketId: socket.id, error: error.message });
-  });
-});
-
-const DEFAULT_PORT = Number(process.env.PORT || 9080);
-
-function startServer(port, attemptsLeft = 3) {
-  const cleanup = (onError, onListening) => {
-    httpServer.removeListener('error', onError);
-    httpServer.removeListener('listening', onListening);
-  };
-
-  const onError = (error) => {
-    cleanup(onError, onListening);
-
-    if (error.code === 'EADDRINUSE' && attemptsLeft > 0) {
-      const nextPort = port + 1;
-      logger.warn(`Port ${port} is busy. Retrying on ${nextPort}...`, { port, nextPort });
-      setTimeout(() => startServer(nextPort, attemptsLeft - 1), 300);
-      return;
-    }
-
-    logger.error(`Failed to start server on port ${port}`, { error: error.message });
-    process.exit(1);
-  };
-
-  const onListening = () => {
-    cleanup(onError, onListening);
-    const address = httpServer.address();
-    const activePort = typeof address === 'object' && address ? address.port : port;
-    console.log(`Server running on port ${activePort}`);
-  };
-
-  httpServer.once('error', onError);
-  httpServer.once('listening', onListening);
-  httpServer.listen(port);
+function operationError(code, status = 403) {
+  const error = new Error(code);
+  error.code = code;
+  error.status = status;
+  return error;
 }
 
-startServer(DEFAULT_PORT);
+function errorCode(error) {
+  return typeof error?.code === 'string' && /^[A-Z_]{1,50}$/.test(error.code) ? error.code : 'OPERATION_FAILED';
+}
+
+export function registerSocketHandlers(io) {
+  io.use(async (socket, next) => {
+    try {
+      assertRealtimeReady(io);
+      const token = extractCredential(socket.handshake.headers, socket.handshake.auth?.token);
+      socket.data.user = await verifyCredential(token);
+      assertRealtimeReady(io);
+      next();
+    } catch (cause) {
+      const unavailable = cause?.code === 'REALTIME_UNAVAILABLE' || cause?.code === 'AUTH_UNAVAILABLE';
+      const code = unavailable ? 'REALTIME_UNAVAILABLE' : 'UNAUTHORIZED';
+      logger.warn('Socket handshake rejected', { code });
+      const error = new Error(unavailable ? 'Service temporarily unavailable' : 'Unauthorized');
+      error.data = { code };
+      next(error);
+    }
+  });
+
+  io.on('connection', (socket) => {
+    let guardTimer;
+    let closed = false;
+    let pendingOperations = 0;
+    let packetWindow = Date.now();
+    let packetCount = 0;
+    const user = socket.data.user;
+    const identityRooms = [`auth:user:${user.googleId}`, `auth:credential:${user.credentialHash}`];
+    if (user.sessionId) identityRooms.push(`auth:session:${user.sessionId}`);
+    const registration = Promise.resolve().then(() => socket.join(identityRooms));
+    registration.catch(() => { socket.disconnect(true); });
+
+    const checkSession = async () => {
+      if (closed) return;
+      try {
+        assertRealtimeReady(io);
+        await assertCredentialActive(user);
+        if (closed) return;
+        const remaining = user.expiresAt - Date.now();
+        if (remaining <= 0) { socket.disconnect(true); return; }
+        guardTimer = setTimeout(() => { void checkSession(); }, Math.min(5000, remaining));
+        guardTimer.unref?.();
+      } catch {
+        logger.warn('Socket credential expired or unavailable', { code: 'UNAUTHORIZED', socketId: socket.id });
+        socket.disconnect(true);
+      }
+    };
+    void checkSession();
+
+    socket.use((packet, next) => {
+      const now = Date.now();
+      if (now - packetWindow >= 10000) { packetWindow = now; packetCount = 0; }
+      packetCount += 1;
+      if (packetCount > 30) {
+        const ack = packet.at(-1);
+        if (typeof ack === 'function') {
+          try { ack({ ok: false, error: 'RATE_LIMITED' }); } catch { socket.disconnect(true); }
+        }
+        next(operationError('RATE_LIMITED', 429));
+        socket.disconnect(true);
+        return;
+      }
+      next();
+    });
+
+    function listen(event, operation) {
+      socket.on(event, (data, ack) => {
+        const respond = (payload) => {
+          try {
+            if (typeof ack === 'function') ack(payload);
+            else if (!payload.ok && socket.connected) socket.emit('operation-error', { event, ...payload });
+          } catch { socket.disconnect(true); }
+        };
+        if (pendingOperations >= 2) { respond({ ok: false, error: 'BUSY' }); return; }
+        pendingOperations += 1;
+        void (async () => {
+          try {
+            await registration;
+            assertRealtimeReady(io);
+            await assertCredentialActive(user);
+            if (closed) return;
+            const result = await operation(data);
+            assertRealtimeReady(io);
+            respond({ ok: true, ...result });
+          } catch (error) {
+            logger.warn('Socket operation rejected', { event, code: errorCode(error), socketId: socket.id });
+            respond({ ok: false, error: errorCode(error) });
+            if (error.status === 401 || error.code === 'REALTIME_UNAVAILABLE') socket.disconnect(true);
+          } finally { pendingOperations -= 1; }
+        })().catch(() => {
+          logger.error('Socket async boundary failed', { code: 'SOCKET_HANDLER_FAILED', socketId: socket.id });
+          socket.disconnect(true);
+        });
+      });
+    }
+
+    const joinTrip = async (requestedTripId) => {
+      assertRealtimeReady(io);
+      const tripId = validateTripId(requestedTripId);
+      if (!socket.rooms.has(tripId) && socket.rooms.size >= 20) throw operationError('ROOM_LIMIT', 429);
+      const guard = beginTripOperation(io, tripId);
+      let member;
+      try {
+        member = await User.findOne({ tripId, authSub: user.googleId, telemetryEnabled: true }).maxTimeMS(2000).lean();
+        if (!member || !await Trip.exists({ _id: tripId, status: 'active' }).maxTimeMS(2000)) throw operationError('FORBIDDEN');
+        await assertCredentialActive(user);
+        const stillMember = await User.exists({ _id: member._id, tripId, authSub: user.googleId, membershipEpoch: member.membershipEpoch, telemetryEnabled: true }).maxTimeMS(2000);
+        const active = await Trip.exists({ _id: tripId, status: 'active' }).maxTimeMS(2000);
+        if (!stillMember || !active || closed) throw operationError('FORBIDDEN');
+        guard.assertCurrent();
+        await socket.join([tripId, `membership:${member._id}`]);
+        guard.assertCurrent();
+        return { tripId, userId: String(member._id), membershipEpoch: member.membershipEpoch };
+      } catch (error) {
+        await socket.leave(tripId);
+        if (member) await socket.leave(`membership:${member._id}`);
+        throw error;
+      } finally {
+        guard.close();
+      }
+    };
+
+    listen('join-trip-room', joinTrip);
+    listen('subscribe-lobby', joinTrip);
+    listen('send-location', async (data) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ValidationError('Telemetry must be an object');
+      const tripId = validateTripId(data.tripId);
+      if (!socket.rooms.has(tripId)) throw operationError('ROOM_NOT_JOINED');
+      const location = await ingestLocation(user, tripId, data, io);
+      return { location };
+    });
+
+    socket.on('disconnect', () => {
+      closed = true;
+      clearTimeout(guardTimer);
+      logger.debug('Socket disconnected', { socketId: socket.id });
+    });
+    socket.on('error', (error) => {
+      logger.warn('Socket error', { socketId: socket.id, code: errorCode(error) });
+    });
+  });
+}
+
+export function createApplication() {
+  const app = express();
+  if (process.env.TRUST_PROXY_HOPS) {
+    const hops = Number(process.env.TRUST_PROXY_HOPS);
+    if (!Number.isSafeInteger(hops) || hops < 0 || hops > 5) throw new Error('Invalid proxy configuration');
+    app.set('trust proxy', hops);
+  }
+  const httpServer = createServer(app);
+  const corsOptions = {
+    origin(origin, callback) {
+      callback(origin && !allowedOrigins.has(origin) ? new Error('Origin not allowed') : null, true);
+    },
+    credentials: true,
+    methods: ['GET', 'POST'],
+  };
+  const io = new Server(httpServer, {
+    cors: corsOptions,
+    maxHttpBufferSize: 8192,
+    allowRequest: (req, callback) => {
+      const origin = req.headers.origin;
+      callback(null, Boolean(origin && allowedOrigins.has(origin)) || (!origin && /^Bearer\s+\S+$/.test(req.headers.authorization || '')));
+    },
+  });
+  app.set('io', io);
+  app.use(cors(corsOptions));
+  app.use(express.json({ limit: '16kb', strict: true }));
+  app.use(requestLogger);
+  app.use(generalApiLimiter);
+  app.use('/api/auth', authRoutes);
+  app.use('/api', mapRoutes);
+  app.use('/api/users', userRoutes);
+  app.use('/api/trips', tripRoutes);
+  app.use('/api/sessions', sessionRoutes);
+  app.get('/healthz', (_req, res) => {
+    const ready = mongoose.connection.readyState === 1 && getRedisClient()?.status === 'ready' && realtimeReady(io);
+    res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'unavailable' });
+  });
+  app.use(errorHandler);
+  registerSocketHandlers(io);
+  return { app, io, httpServer };
+}
+
+export async function startServer() {
+  let stage = 'configuration';
+  const { io, httpServer } = createApplication();
+  let subscriber;
+  let shuttingDown = false;
+  let redis;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const deadline = setTimeout(() => { process.exitCode = 1; httpServer.closeAllConnections(); }, 15000);
+    deadline.unref();
+    try {
+      io.local.disconnectSockets(true);
+      await shutdownLocationQueue();
+      await new Promise((resolve) => io.close(resolve));
+      await drainRealtime(io);
+    } catch {
+      logger.error('Server shutdown failed', { code: 'SHUTDOWN_FAILED' });
+      process.exitCode = 1;
+    } finally {
+      subscriber?.disconnect();
+      redis?.disconnect();
+      try { await mongoose.disconnect(); }
+      catch { process.exitCode = 1; }
+      clearTimeout(deadline);
+    }
+  };
+  try {
+    configureDns();
+    redis = getRedisClient();
+    if (!process.env.GOOGLE_CLIENT_ID || !redis || allowedOrigins.size === 0) throw new Error('Missing server configuration');
+    if (redis.status !== 'ready') {
+      await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(deadline);
+          redis.removeListener('ready', onReady);
+          redis.removeListener('error', onError);
+        };
+        const onReady = () => { cleanup(); resolve(); };
+        const onError = () => { cleanup(); reject(new Error('Security store unavailable')); };
+        const deadline = setTimeout(onError, 2500);
+        redis.once('ready', onReady);
+        redis.once('error', onError);
+        if (redis.status === 'wait') void redis.connect().catch(onError);
+      });
+    }
+    stage = 'security-store';
+    if (await redis.ping() !== 'PONG') throw new Error('Security store unavailable');
+    stage = 'database';
+    if (!await connectDB()) throw new Error('Database unavailable');
+    const topology = await mongoose.connection.db.admin().command({ hello: 1 });
+    if (!topology.setName && topology.msg !== 'isdbgrid') throw new Error('MongoDB transactions are required');
+    const indexes = await User.collection.indexes();
+    if (!indexes.some((index) => index.unique && Object.keys(index.key).length === 2 && index.key.tripId === 1 && index.key.authSub === 1 &&
+      JSON.stringify(index.partialFilterExpression) === JSON.stringify({ tripId: { $type: 'objectId' } }) && !index.sparse)) {
+      throw new Error('Security index migration required');
+    }
+    const tripIndexes = await Trip.collection.indexes();
+    if (!tripIndexes.some((index) => index.unique && Object.keys(index.key).length === 1 && index.key.tripCode === 1 && !index.partialFilterExpression && !index.sparse)) {
+      throw new Error('Trip code index migration required');
+    }
+    if (await User.exists({ $or: [{ membershipEpoch: { $exists: false } }, { locationVersion: { $exists: false } }, { telemetryEnabled: { $exists: false } }] })) {
+      throw new Error('Membership backfill required');
+    }
+    subscriber = redis.duplicate({ lazyConnect: true });
+    subscriber.on('error', () => { logger.warn('Socket subscriber unavailable', { code: 'ADAPTER_UNAVAILABLE' }); });
+    await subscriber.connect();
+    await initializeRealtime(io, redis, subscriber);
+    const port = Number(process.env.PORT || 9080);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid server port');
+    await new Promise((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(port, process.env.HOST || '0.0.0.0', () => {
+        httpServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+    httpServer.on('error', () => {
+      logger.error('HTTP server failed', { code: 'SERVER_ERROR' });
+      void shutdown();
+    });
+    process.once('SIGTERM', () => { void shutdown(); });
+    process.once('SIGINT', () => { void shutdown(); });
+    logger.info('Server listening', { port });
+    return { io, httpServer, shutdown };
+  } catch {
+    await shutdown();
+    logger.error('Server startup rejected', { code: 'STARTUP_FAILED', stage });
+    process.exitCode = 1;
+    return null;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void startServer().catch(() => {
+    logger.error('Server startup failed', { code: 'STARTUP_FAILED' });
+    process.exitCode = 1;
+  });
+}

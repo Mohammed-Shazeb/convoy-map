@@ -5,6 +5,9 @@ const userSchema = new mongoose.Schema({
     type: String,
     required: true,
     trim: true,
+    minlength: 1,
+    maxlength: 50,
+    match: /^[a-zA-Z0-9_\- ]+$/,
   },
   tripId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -22,24 +25,72 @@ const userSchema = new mongoose.Schema({
   },
   authProvider: {
     type: String,
-    default: null,
+    required: true,
+    enum: ['google'],
+    default: 'google',
   },
   authSub: {
     type: String,
-    default: null,
+    required: true,
+    trim: true,
+    minlength: 1,
+    maxlength: 255,
     index: true,
   },
-  location: {
-    lat: { type: Number, default: null },
-    lng: { type: Number, default: null },
+  membershipEpoch: {
+    type: Number,
+    required: true,
+    default: 1,
+    min: 1,
+    validate: Number.isSafeInteger,
   },
+  locationVersion: {
+    type: Number,
+    required: true,
+    default: 0,
+    min: 0,
+    validate: Number.isSafeInteger,
+  },
+  telemetryEnabled: {
+    type: Boolean,
+    required: true,
+    default: true,
+  },
+  location: {
+    lat: {
+      type: Number,
+      default: null,
+      min: -90,
+      max: 90,
+      validate: (value) => value === null || Number.isFinite(value),
+    },
+    lng: {
+      type: Number,
+      default: null,
+      min: -180,
+      max: 180,
+      validate: (value) => value === null || Number.isFinite(value),
+    },
+  },
+  // Speed is stored in kilometres per hour.
   speed: {
     type: Number,
+    required: true,
     default: 0,
+    min: 0,
+    validate: Number.isFinite,
   },
   heading: {
     type: Number,
+    required: true,
     default: 0,
+    min: 0,
+    max: 360,
+    validate: Number.isFinite,
+  },
+  observedAt: {
+    type: Date,
+    default: null,
   },
   lastLocationUpdate: {
     type: Date,
@@ -55,8 +106,11 @@ userSchema.index({ tripId: 1 });
 userSchema.index({ lastLocationUpdate: 1 });
 // Index for auth lookup
 userSchema.index({ authProvider: 1, authSub: 1 });
-// Compound index for duplicate prevention
-userSchema.index({ tripId: 1, authSub: 1 }, { sparse: true });
+// Detached memberships may coexist; trip membership is unique per identity.
+userSchema.index({ tripId: 1, authSub: 1 }, {
+  unique: true,
+  partialFilterExpression: { tripId: { $type: 'objectId' } },
+});
 
 const User = mongoose.model("User", userSchema);
 export default User;

@@ -1,51 +1,26 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:9080/api';
-const AUTH_TOKEN_KEY = 'convoy_google_credential';
-const AUTH_EXPIRES_KEY = 'convoy_google_expires_at';
 const AUTH_PROFILE_KEY = 'convoy_auth_profile';
-const EXPIRY_SKEW_MS = 60 * 1000;
+
+function clearLegacyAuthStorage() {
+  // Discard credentials cached before the HttpOnly cookie-session migration.
+  localStorage.removeItem('convoy_google_credential');
+  localStorage.removeItem('convoy_google_expires_at');
+}
 
 function clearAuthStorage() {
-  localStorage.removeItem(AUTH_TOKEN_KEY);
-  localStorage.removeItem(AUTH_EXPIRES_KEY);
+  clearLegacyAuthStorage();
   localStorage.removeItem(AUTH_PROFILE_KEY);
 }
 
-function getAuthToken() {
-  const token = localStorage.getItem(AUTH_TOKEN_KEY) || '';
-  const expiresAt = Number(localStorage.getItem(AUTH_EXPIRES_KEY) || 0);
-
-  if (token && expiresAt && Date.now() + EXPIRY_SKEW_MS >= expiresAt) {
-    clearAuthStorage();
-    return '';
-  }
-
-  return token;
-}
-
-export function storeAuthSession({ token, expiresAt, profile }) {
-  if (token) {
-    localStorage.setItem(AUTH_TOKEN_KEY, token);
-  }
-
-  if (expiresAt) {
-    localStorage.setItem(AUTH_EXPIRES_KEY, String(expiresAt));
-  }
-
+function storeAuthProfile(profile) {
   if (profile) {
     localStorage.setItem(AUTH_PROFILE_KEY, JSON.stringify(profile));
   }
 }
 
-export function clearAuthSession() {
-  clearAuthStorage();
-}
-
-export function getStoredAuthToken() {
-  return getAuthToken();
-}
-
 export function getStoredAuthProfile() {
   try {
+    clearLegacyAuthStorage();
     const stored = localStorage.getItem(AUTH_PROFILE_KEY);
     return stored ? JSON.parse(stored) : null;
   } catch {
@@ -53,28 +28,45 @@ export function getStoredAuthProfile() {
   }
 }
 
+export function getScopedStorageKey(baseKey) {
+  const profile = getStoredAuthProfile();
+  const identity = (profile?.email || profile?.sub || 'anonymous').toString().trim().toLowerCase();
+  return `${baseKey}:${identity}`;
+}
+
 async function request(path, options = {}) {
-  const token = getAuthToken();
-  const response = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {}),
-    },
-    credentials: 'include',
-    ...options,
-  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      },
+      credentials: 'include',
+    });
 
-  const data = await response.json().catch(() => ({}));
-
-  if (!response.ok) {
-    if (response.status === 401 && data.message === 'Token expired') {
-      clearAuthStorage();
+    let data;
+    try { data = await response.json(); }
+    catch (error) {
+      if (controller.signal.aborted) throw error;
+      throw new Error('The server returned an unreadable response. Please try again.');
     }
-    throw new Error(data.message || 'Request failed');
+    if (!response.ok) throw new Error(data.message || 'Request failed');
+    return data;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error('The connection timed out. Check your connection and try again.');
+    }
+    if (error instanceof TypeError) {
+      throw new Error('Unable to connect. Check your internet connection and try again.');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
-
-  return data;
 }
 
 export function createTrip(payload) {
@@ -89,17 +81,16 @@ export function googleLogin(payload) {
     method: 'POST',
     body: JSON.stringify(payload),
   }).then((data) => {
-    // If server created a sessionToken and set a cookie, the client doesn't
-    // need to store the Google token. If sessionToken is null, fall back to
-    // storing the Google token in localStorage for auth headers.
-    if (data.sessionToken) {
-      // store profile only
-      storeAuthSession({ profile: data.profile });
-    } else if (data.googleToken) {
-      storeAuthSession({ token: data.googleToken, expiresAt: data.expiresAt, profile: data.profile });
-    }
+    clearAuthStorage();
+    storeAuthProfile(data.profile);
     return data;
   });
+}
+
+export async function logout() {
+  const data = await request('/users/logout', { method: 'POST' });
+  clearAuthStorage();
+  return data;
 }
 
 export function joinTrip(payload) {

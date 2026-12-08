@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { getParticipants, getTripByCode, joinTrip } from '../services/api.js';
-import { createSocket } from '../services/socket.js';
+import { getScopedStorageKey, getTripByCode, joinTrip } from '../services/api.js';
 import { ArrowLeft, Car, Bike, Truck, MapPin, Users, Hash, User as UserIcon, ArrowRight } from 'lucide-react';
 import { isAuthenticated } from '../utils/auth.js';
+import { saveTripSession } from '../utils/tripSession.js';
 import { getJoinTripMissingFields } from '../utils/validation.js';
 import './JoinTripPage.css';
 
 function JoinTripPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const usernameKey = getScopedStorageKey('convoy_username');
   const initialUsername = useMemo(
-    () => location.state?.username || localStorage.getItem('convoy_username') || '',
-    [location.state?.username]
+    () => location.state?.username || localStorage.getItem(usernameKey) || '',
+    [location.state?.username, usernameKey]
   );
 
   const [form, setForm] = useState({
@@ -25,11 +26,8 @@ function JoinTripPage() {
   const [error, setError] = useState('');
   const [tripPreview, setTripPreview] = useState(null);
   const [previewError, setPreviewError] = useState('');
-  const [joinedRoom, setJoinedRoom] = useState(null);
-  const [roomParticipants, setRoomParticipants] = useState([]);
   const [showValidation, setShowValidation] = useState(false);
   const debounceRef = useRef(null);
-  const socketRef = useRef(null);
   const isSignedIn = isAuthenticated();
   const missingFields = getJoinTripMissingFields(form);
   const isFormValid = missingFields.length === 0;
@@ -55,57 +53,8 @@ function JoinTripPage() {
     return () => clearTimeout(debounceRef.current);
   }, [form.tripCode]);
 
-  useEffect(() => {
-    if (!joinedRoom?.tripId) return undefined;
-
-    let mounted = true;
-
-    const bootstrap = async () => {
-      try {
-        const data = await getParticipants(joinedRoom.tripId);
-        if (mounted) setRoomParticipants(data.participants || []);
-      } catch {
-        // ignore
-      }
-    };
-
-    bootstrap();
-
-    const socket = createSocket();
-    socketRef.current = socket;
-    socket.emit('subscribe-lobby', joinedRoom.tripId);
-
-    socket.on('participants-updated', (payload) => {
-      if (!payload?.participants) return;
-      setRoomParticipants(payload.participants);
-    });
-
-    socket.on('trip-started', (payload) => {
-      if (!payload?.tripId) return;
-      navigate(`/trip/${payload.tripId}`, {
-        replace: true,
-        state: {
-          tripId: payload.tripId,
-          userId: joinedRoom.userId,
-          tripCode: joinedRoom.tripCode,
-          source: joinedRoom.source,
-          destination: joinedRoom.destination,
-          tripMode: joinedRoom.tripMode || 'group',
-          hasStarted: true,
-        },
-      });
-    });
-
-    return () => {
-      mounted = false;
-      socketRef.current = null;
-      socket.disconnect();
-    };
-  }, [joinedRoom?.tripId, joinedRoom?.destination, joinedRoom?.source, joinedRoom?.tripCode, joinedRoom?.tripMode, joinedRoom?.userId, navigate]);
-
   const onSubmit = async (event) => {
     event.preventDefault();
-    if (joinedRoom) return;
     setShowValidation(true);
 
     if (!isSignedIn) {
@@ -122,7 +71,7 @@ function JoinTripPage() {
 
 
     try {
-      localStorage.setItem('convoy_username', form.username.trim());
+      localStorage.setItem(usernameKey, form.username.trim());
       const data = await joinTrip({
         username: form.username.trim(),
         tripCode: form.tripCode.trim().toUpperCase(),
@@ -130,49 +79,25 @@ function JoinTripPage() {
         vehicleType: form.vehicleType,
       });
 
-      setJoinedRoom({
+      const tripSession = {
         tripId: data.tripId,
         userId: data.userId,
         tripCode: data.tripCode || form.tripCode.trim().toUpperCase(),
         source: data.source,
         destination: data.destination,
-        tripMode: data.tripMode,
+        tripMode: data.tripMode || 'group',
         hasStarted: Boolean(data.hasStarted),
-      });
+        isHost: false,
+        username: form.username.trim(),
+      };
 
-
-      setRoomParticipants((prev) => {
-        const existing = prev.some((member) => String(member.userId) === String(data.userId));
-        if (existing) return prev;
-
-        return [
-          ...prev,
-          {
-            userId: data.userId,
-            username: form.username.trim(),
-            isHost: false,
-            vehicle: data.vehicle || null,
-          },
-        ];
-      });
-
+      saveTripSession(tripSession);
       setError('');
 
-      if (data.hasStarted) {
-        navigate(`/trip/${data.tripId}`, {
-          replace: true,
-          state: {
-            tripId: data.tripId,
-            userId: data.userId,
-            tripCode: data.tripCode || form.tripCode.trim().toUpperCase(),
-            source: data.source,
-            destination: data.destination,
-            tripMode: data.tripMode,
-            hasStarted: true,
-          },
-        });
-        return;
-      }
+      navigate(`/trip/${data.tripId}${data.hasStarted ? '' : '/lobby'}`, {
+        replace: true,
+        state: tripSession,
+      });
     } catch (submitError) {
       setError(submitError.message);
     } finally {
@@ -195,7 +120,7 @@ function JoinTripPage() {
 
       <div className="join-page__content">
         <header className="join-page__header animate-fade-in">
-          <button onClick={() => navigate('/')} className="join-page__back" type="button">
+          <button onClick={() => navigate('/')} className="join-page__back" type="button" aria-label="Back to home">
             <ArrowLeft size={18} />
           </button>
           <h1 className="join-page__title">Join a Trip</h1>
@@ -236,7 +161,7 @@ function JoinTripPage() {
             <div className="join-page__preview animate-scale-in">
               <p className="join-page__preview-label">Trip Preview</p>
               {previewError ? (
-                <p className="error" style={{ marginTop: '0.5rem' }}>{previewError}</p>
+                <p className="error" style={{ marginTop: '0.5rem' }} role="alert">{previewError}</p>
               ) : tripPreview ? (
                 <div className="join-page__preview-list">
                   <div className="join-page__preview-item">
@@ -274,37 +199,11 @@ function JoinTripPage() {
           ) : null}
 
           {showValidation && !isFormValid ? (
-            <p className="error" style={{ marginTop: '1rem' }}>
+            <p className="error" style={{ marginTop: '1rem' }} role="alert">
               Please complete all required fields to continue.
             </p>
           ) : null}
-          {error ? <p className="error" style={{ marginTop: '1rem' }}>{error}</p> : null}
-
-          {joinedRoom ? (
-            <div className="join-page__room animate-slide-up">
-              <p className="join-page__preview-label">Room Joined</p>
-              <div className="join-page__room-row">
-                <span className="join-page__room-key">Code</span>
-                <span className="join-page__room-value">{joinedRoom.tripCode}</span>
-              </div>
-              <div className="join-page__room-row">
-                <span className="join-page__room-key">Route</span>
-                <span className="join-page__room-value">{joinedRoom.source} → {joinedRoom.destination}</span>
-              </div>
-              <div className="join-page__room-members">
-                <p className="join-page__room-members-title">Lobby Members ({roomParticipants.length})</p>
-                <div className="join-page__room-member-list">
-                  {roomParticipants.map((member) => (
-                    <div key={member.userId} className="join-page__room-member">
-                      <span className="join-page__room-member-name">{member.username}</span>
-                      <span className="join-page__room-member-meta">{member.vehicle?.type || 'member'}</span>
-                    </div>
-                  ))}
-                </div>
-                <p className="join-page__room-note">You are in the room lobby. Trip map opens when host starts the trip.</p>
-              </div>
-            </div>
-          ) : null}
+          {error ? <p className="error" style={{ marginTop: '1rem' }} role="alert">{error}</p> : null}
 
           <div className="join-page__spacer" />
 
@@ -312,9 +211,9 @@ function JoinTripPage() {
             <button
               className="join-page__button"
               type="submit"
-              disabled={loading || Boolean(joinedRoom) || !isFormValid || !isSignedIn}
+              disabled={loading || !isFormValid || !isSignedIn}
             >
-              {joinedRoom ? 'Joined' : loading ? 'Joining...' : 'Join Trip'}
+              {loading ? 'Joining...' : 'Join Trip'}
               <ArrowRight size={18} />
             </button>
           </div>
@@ -331,6 +230,7 @@ function InputField({ icon, placeholder, value, onChange }) {
       <input
         type="text"
         placeholder={placeholder}
+        aria-label={placeholder}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         className="join-page__input"
@@ -344,6 +244,7 @@ function VehicleOption({ icon, label, selected, onClick }) {
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={selected}
       className={`join-page__vehicle-option ${selected ? 'join-page__vehicle-option--selected' : ''}`}
     >
       {icon}

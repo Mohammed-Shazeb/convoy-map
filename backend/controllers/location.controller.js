@@ -1,336 +1,379 @@
-import Trip from "../models/trip.model.js";
-import User from "../models/user.model.js";
-import Vehicle from "../models/vehicle.model.js";
-import { getRedisClient } from "../utils/redisClient.js";
-import { sanitizeVehicleName, validateCoordinates, validateSpeed, validateHeading } from "../utils/validation.js";
-import { logger } from "../utils/logger.js";
+import mongoose from 'mongoose';
+import Trip from '../models/trip.model.js';
+import User from '../models/user.model.js';
+import { getRedisClient } from '../utils/redisClient.js';
+import { assertCredentialActive } from '../middleware/auth.middleware.js';
+import { validateTelemetry, validateTripId } from '../utils/validation.js';
+import { logger } from '../utils/logger.js';
+import { beginTripOperation, broadcastRoom } from '../services/realtime.js';
 
-const redis = getRedisClient();
-const CACHE_TTL_SECONDS = 5;  //Cached data in Redis lives for 5 seconds
-const LOCATION_FLUSH_MS = 4000;  //Location updates are saved to the database every 4 seconds
-const STALE_THRESHOLD_MS = 25000; // If a user hasn’t updated their location in 25 seconds, they are considered offline
+const FLUSH_MS = 250;
+const MAX_BATCH = 128;
+const MAX_PENDING = 512;
+const POSTCOMMIT_CONCURRENCY = 16;
+const CONFIRMATION_TIMEOUT_MS = 15000;
+const pending = new Map();
+const inFlight = new Set();
+let timer = null;
+let flushing = null;
+let stopping = false;
 
-// Track user IDs to pending updates for cleanup
-const pendingLocationUpdates = new Map();
-let flushTimer = null;
+const reserveVersionScript = `
+if redis.call('EXISTS', KEYS[1]) == 1 then return redis.error_reply('RATE_LIMITED') end
+local version = math.max(tonumber(redis.call('GET', KEYS[2]) or '0'), tonumber(ARGV[1]))
+if version >= 9007199254740990 then return redis.error_reply('VERSION_EXHAUSTED') end
+redis.call('SET', KEYS[1], '1', 'PX', 1000)
+redis.call('SET', KEYS[2], string.format('%.0f', version + 1), 'EX', 2592000)
+return string.format('%.0f', version + 1)
+`;
 
-const cacheKeys = {
-  locations: (tripId) => `trip:${tripId}:locations`,
-  participants: (tripId) => `trip:${tripId}:participants`,
-};
-
-async function getAuthenticatedUser(req, tripId) {
-	const googleId = req.authUser?.googleId;
-	if (!googleId) return null;
-	const query = tripId ? { authSub: googleId, tripId } : { authSub: googleId };
-	return User.findOne(query);
+export class LocationError extends Error {
+  constructor(code, status, message) {
+    super(message);
+    this.name = 'LocationError';
+    this.code = code;
+    this.status = status;
+  }
 }
 
-const isOnline = (date) => {
-  if (!date) return false;
-  return Date.now() - new Date(date).getTime() <= STALE_THRESHOLD_MS;
-};
+function settle(entry, error, value) {
+  if (entry.settled) return;
+  entry.settled = true;
+  clearTimeout(entry.timeout);
+  if (pending.get(entry.userId) === entry) pending.delete(entry.userId);
+  if (error) entry.reject(error);
+  else entry.resolve(value);
+}
 
-const hydrateLocations = (users) =>
-  users.map((user) => ({
-    userId: user._id,
-    username: user.username,
-    isHost: user.isHost,
-    vehicle: user.vehicleId
-      ? {
-          id: user.vehicleId._id,
-          vehicleName: user.vehicleId.vehicleName,
-          type: user.vehicleId.type,
-        }
-      : null,
-    location: user.location,
-    speed: user.speed,
-    heading: user.heading,
-    lastLocationUpdate: user.lastLocationUpdate,
-    online: isOnline(user.lastLocationUpdate),
-  }));
-
-const hydrateParticipants = (users) =>
-  users.map((user) => ({
-    userId: user._id,
-    username: user.username,
-    isHost: user.isHost,
-    vehicle: user.vehicleId
-      ? {
-          id: user.vehicleId._id,
-          vehicleName: user.vehicleId.vehicleName,
-          type: user.vehicleId.type,
-        }
-      : null,
-  }));
-
-async function flushLocationQueue(io) {
-  if (pendingLocationUpdates.size === 0) return;
-
-  const operations = [];
-  const broadcasts = [];
-
-  pendingLocationUpdates.forEach((payload) => {
-    operations.push({
-      updateOne: {
-        filter: { _id: payload.userId, tripId: payload.tripId },
-        update: {
-          $set: {
-            location: { lat: payload.lat, lng: payload.lng },
-            speed: payload.speed,
-            heading: payload.heading,
-            lastLocationUpdate: payload.lastLocationUpdate,
-          },
-        },
-      },
+function scheduleFlush(delay = FLUSH_MS) {
+  if (timer || flushing || stopping || pending.size === 0) return;
+  timer = setTimeout(() => {
+    timer = null;
+    void flushLocationQueue().catch(() => {
+      logger.error('Location scheduler failed', { code: 'FLUSH_FAILED' });
     });
+  }, delay);
+  timer.unref?.();
+}
 
-    broadcasts.push(payload);
-  });
+function isCurrent(member, entry) {
+  return member && String(member.tripId) === entry.tripId &&
+    member.authSub === entry.identity.googleId && member.telemetryEnabled === true &&
+    member.membershipEpoch === entry.membershipEpoch &&
+    (member.locationVersion ?? 0) < entry.version &&
+    (!member.observedAt || new Date(member.observedAt).getTime() < entry.observedAt);
+}
 
-  pendingLocationUpdates.clear();
-
-  if (operations.length > 0) {
-    try {
-      const result = await User.bulkWrite(operations, { ordered: false });
-      logger.debug('Location updates flushed', { count: result.modifiedCount, upserted: result.upsertedCount });
-    } catch (err) {
-      logger.error('Bulk write failed', { error: err.message, operationCount: operations.length });
-      // Re-add failed operations back to pending
-      broadcasts.forEach((payload) => {
-        pendingLocationUpdates.set(String(payload.userId), payload);
-      });
-      return;
-    }
+function realtimeFailure(error) {
+  if (error instanceof LocationError) return error;
+  if (error?.code === 'MEMBERSHIP_CHANGED' && error?.status === 403) {
+    return new LocationError('MEMBERSHIP_CHANGED', 403, 'Trip authorization changed');
   }
+  return new LocationError('REALTIME_UNAVAILABLE', 503, 'Location broadcast was not confirmed');
+}
 
-  broadcasts.forEach((payload) => {
-    io?.to(payload.tripId).emit('receive-location', {
-      userId: payload.userId,
-      latitude: payload.lat,
-      longitude: payload.lng,
-      speed: payload.speed,
-      heading: payload.heading,
-      timestamp: payload.lastLocationUpdate,
-    });
-  });
-
-  if (redis) {
-    try {
-      const keysToClear = broadcasts.map((b) => [cacheKeys.locations(b.tripId), cacheKeys.participants(b.tripId)]).flat();
-      if (keysToClear.length) {
-        await redis.del(...keysToClear);
+async function persistTripBatch(tripId, entries) {
+  let session;
+  let candidates = [];
+  let accepted = [];
+  const guards = new Map();
+  try {
+    // Capture revocation generations before even session acquisition can yield.
+    for (const entry of entries) {
+      if (!guards.has(entry.io)) {
+        try { guards.set(entry.io, beginTripOperation(entry.io, tripId)); }
+        catch (error) { throw realtimeFailure(error); }
       }
-    } catch (err) {
-      logger.warn('Redis clear failed', { error: err.message });
+    }
+    session = await mongoose.startSession();
+    await session.withTransaction(async () => {
+      accepted = [];
+      // MongoDB may retry this callback: never reuse an earlier authorization result.
+      const authorized = await Promise.all(entries.map(async (entry) => {
+        if (entry.settled) return false;
+        try {
+          await assertCredentialActive(entry.identity);
+          return !entry.settled;
+        } catch {
+          settle(entry, new LocationError('UNAUTHORIZED', 401, 'Authentication is no longer valid'));
+          return false;
+        }
+      }));
+      candidates = entries.filter((entry, index) => authorized[index]);
+      if (candidates.length === 0) return;
+
+      const trip = await Trip.findOneAndUpdate(
+        { _id: tripId, status: 'active' },
+        { $inc: { revision: 1 } },
+        { session, new: true, maxTimeMS: 3000 },
+      ).lean();
+      if (!trip) throw new LocationError('TRIP_INACTIVE', 409, 'Trip is no longer active');
+
+      const members = await User.find({ _id: { $in: candidates.map((entry) => entry.userId) }, tripId })
+        .session(session).maxTimeMS(3000).lean();
+      const byId = new Map(members.map((member) => [String(member._id), member]));
+      accepted = candidates.filter((entry) => !entry.settled && isCurrent(byId.get(entry.userId), entry));
+      if (accepted.length === 0) return;
+
+      const operations = accepted.map((entry) => ({
+        updateOne: {
+          filter: {
+            _id: entry.userId,
+            tripId,
+            authSub: entry.identity.googleId,
+            membershipEpoch: entry.membershipEpoch,
+            telemetryEnabled: true,
+            $and: [
+              { $or: [{ locationVersion: { $exists: false } }, { locationVersion: { $lt: entry.version } }] },
+              { $or: [{ observedAt: null }, { observedAt: { $lt: new Date(entry.observedAt) } }] },
+            ],
+          },
+          update: { $set: {
+            location: { lat: entry.lat, lng: entry.lng },
+            speed: entry.speed,
+            heading: entry.heading,
+            observedAt: new Date(entry.observedAt),
+            lastLocationUpdate: new Date(entry.receivedAt),
+            locationVersion: entry.version,
+          } },
+          upsert: false,
+        },
+      }));
+      const result = await User.bulkWrite(operations, { session, ordered: false });
+      if (result.matchedCount !== operations.length) {
+        throw new LocationError('WRITE_CONFLICT', 409, 'Membership or location changed during persistence');
+      }
+      try {
+        // Every accepted write must still be authorized, even if its caller timed out.
+        await Promise.all(accepted.map((entry) => assertCredentialActive(entry.identity)));
+      } catch {
+        throw new LocationError('UNAUTHORIZED', 401, 'Authentication is no longer valid');
+      }
+    }, {
+      readConcern: { level: 'snapshot' },
+      writeConcern: { w: 'majority', j: true, wtimeoutMS: 5000 },
+      maxCommitTimeMS: 5000,
+      timeoutMS: 10000,
+    });
+
+    const acceptedIds = new Set(accepted.map((entry) => entry.userId));
+    for (const entry of candidates) {
+      if (!acceptedIds.has(entry.userId)) {
+        settle(entry, new LocationError('STALE_LOCATION', 409, 'Location is stale or membership has changed'));
+      }
+    }
+    if (accepted.length) {
+      try {
+        const redis = getRedisClient();
+        if (redis) await redis.del(`trip:${tripId}:locations`, `trip:${tripId}:participants`);
+      } catch {
+        logger.warn('Location cache invalidation failed', { code: 'CACHE_UNAVAILABLE', tripId });
+      }
+    }
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(POSTCOMMIT_CONCURRENCY, accepted.length) }, async () => {
+      while (next < accepted.length) {
+        const entry = accepted[next++];
+        if (entry.settled) continue;
+        try {
+          await assertCredentialActive(entry.identity);
+        } catch {
+          settle(entry, new LocationError('UNAUTHORIZED', 401, 'Authentication is no longer valid'));
+          continue;
+        }
+        if (entry.settled) continue;
+        const payload = {
+          userId: entry.userId,
+          latitude: entry.lat,
+          longitude: entry.lng,
+          speed: entry.speed,
+          heading: entry.heading,
+          observedAt: new Date(entry.observedAt).toISOString(),
+          timestamp: new Date(entry.receivedAt).toISOString(),
+          locationVersion: entry.version,
+          membershipEpoch: entry.membershipEpoch,
+        };
+        try {
+          const guard = guards.get(entry.io);
+          guard.assertCurrent();
+          let current;
+          try {
+            current = await User.exists({
+              _id: entry.userId,
+              tripId,
+              authSub: entry.identity.googleId,
+              membershipEpoch: entry.membershipEpoch,
+              telemetryEnabled: true,
+              locationVersion: entry.version,
+            }).maxTimeMS(2000);
+          } catch {
+            throw new LocationError('PERSISTENCE_FAILED', 503, 'Location was not confirmed; retry with a fresh observation');
+          }
+          guard.assertCurrent();
+          if (!current) throw new LocationError('STALE_LOCATION', 409, 'Location is stale or membership has changed');
+          if (entry.settled) continue;
+          // No await between the generation check and broadcastRoom's synchronous emit.
+          await broadcastRoom(entry.io, tripId, 'receive-location', payload);
+          guard.assertCurrent();
+          settle(entry, null, payload);
+        } catch (error) {
+          const failure = realtimeFailure(error);
+          logger.warn('Persisted location publication rejected', { code: failure.code, tripId });
+          settle(entry, failure);
+        }
+      }
+    }));
+  } catch (error) {
+    const failure = error instanceof LocationError
+      ? error
+      : new LocationError('PERSISTENCE_FAILED', 503, 'Location was not confirmed; retry with a fresh observation');
+    logger.warn('Location batch rejected', { code: failure.code, tripId, count: entries.length });
+    for (const entry of entries) settle(entry, failure);
+  } finally {
+    for (const guard of guards.values()) guard.close();
+    if (session) {
+      try { await session.endSession(); }
+      catch { logger.warn('Location transaction cleanup failed', { code: 'SESSION_CLEANUP_FAILED' }); }
     }
   }
 }
 
-const scheduleFlush = (io) => {
-  if (flushTimer) return;
-  flushTimer = setTimeout(async () => {
-    flushTimer = null;
-    await flushLocationQueue(io);
-  }, LOCATION_FLUSH_MS);
-};
+export function flushLocationQueue() {
+  if (flushing) return flushing;
+  if (timer) clearTimeout(timer);
+  timer = null;
+  if (pending.size === 0) return Promise.resolve();
+  const entries = [...pending.values()].slice(0, MAX_BATCH);
+  for (const entry of entries) {
+    pending.delete(entry.userId);
+    inFlight.add(entry);
+  }
+  const groups = new Map();
+  for (const entry of entries) {
+    if (!groups.has(entry.tripId)) groups.set(entry.tripId, []);
+    groups.get(entry.tripId).push(entry);
+  }
+  flushing = (async () => {
+    try {
+      for (const [tripId, batch] of groups) await persistTripBatch(tripId, batch);
+    } catch {
+      for (const entry of entries) settle(entry, new LocationError('PERSISTENCE_FAILED', 503, 'Location was not confirmed'));
+      logger.error('Location worker failed', { code: 'FLUSH_FAILED' });
+    } finally {
+      for (const entry of entries) inFlight.delete(entry);
+      flushing = null;
+      scheduleFlush(pending.size >= MAX_BATCH ? 0 : FLUSH_MS);
+    }
+  })();
+  return flushing;
+}
 
-// Export cleanup function for socket handlers
-export const cleanupUserOnDisconnect = (userId) => {
-  pendingLocationUpdates.delete(String(userId));
-  logger.debug('User cleanup on disconnect', { userId });
-};
+export async function ingestLocation(identity, requestedTripId, data, io) {
+  const tripId = validateTripId(requestedTripId);
+  const telemetry = validateTelemetry(data);
+  if (stopping) throw new LocationError('SERVER_STOPPING', 503, 'Server is shutting down');
+  if (pending.size + inFlight.size >= MAX_PENDING) throw new LocationError('QUEUE_FULL', 503, 'Location pipeline is at capacity');
+  await assertCredentialActive(identity);
+  const member = await User.findOne({ authSub: identity.googleId, tripId, telemetryEnabled: true }).maxTimeMS(2000).lean();
+  if (!member) throw new LocationError('FORBIDDEN', 403, 'Not an active trip participant');
+  if (!Number.isSafeInteger(member.membershipEpoch) || member.membershipEpoch < 1) {
+    throw new LocationError('MEMBERSHIP_NOT_READY', 409, 'Trip membership requires migration');
+  }
+  if (member.observedAt && new Date(member.observedAt).getTime() >= telemetry.observedAt) {
+    throw new LocationError('STALE_LOCATION', 409, 'Observation is not newer than the stored location');
+  }
+  const userId = String(member._id);
+  const redis = getRedisClient();
+  if (!redis) throw new LocationError('AUTH_UNAVAILABLE', 401, 'Authentication service unavailable');
+  let version;
+  try {
+    version = Number(await redis.eval(reserveVersionScript, 2,
+      `telemetry:{${userId}}:rate`, `telemetry:{${userId}}:version`, member.locationVersion ?? 0));
+  } catch (error) {
+    if (error.message === 'RATE_LIMITED') throw new LocationError('RATE_LIMITED', 429, 'Maximum one location update per second');
+    throw new LocationError('AUTH_UNAVAILABLE', 401, 'Security service unavailable');
+  }
+  if (!Number.isSafeInteger(version) || version <= (member.locationVersion ?? 0)) {
+    throw new LocationError('VERSION_INVALID', 503, 'Unable to reserve a location version');
+  }
+  if (stopping || pending.size + inFlight.size >= MAX_PENDING) {
+    throw new LocationError('QUEUE_FULL', 503, 'Location pipeline is at capacity');
+  }
+  const previous = pending.get(userId);
+  if (previous && (previous.version >= version || previous.observedAt >= telemetry.observedAt)) {
+    throw new LocationError('STALE_LOCATION', 409, 'Observation was superseded');
+  }
+  if (previous) settle(previous, new LocationError('SUPERSEDED', 409, 'A newer observation superseded this update'));
+  return new Promise((resolve, reject) => {
+    const entry = { ...telemetry, userId, tripId, identity, io, version, membershipEpoch: member.membershipEpoch, resolve, reject, settled: false };
+    entry.timeout = setTimeout(() => {
+      settle(entry, new LocationError('CONFIRMATION_TIMEOUT', 503, 'Persistence was not confirmed in time'));
+    }, CONFIRMATION_TIMEOUT_MS);
+    entry.timeout.unref?.();
+    pending.set(userId, entry);
+    if (pending.size >= MAX_BATCH && timer) { clearTimeout(timer); timer = null; }
+    scheduleFlush(pending.size >= MAX_BATCH ? 0 : FLUSH_MS);
+  });
+}
 
-// save user live lat/lng, speed, heading, optional vehicle (batched)
+export async function shutdownLocationQueue() {
+  stopping = true;
+  if (timer) clearTimeout(timer);
+  timer = null;
+  for (const entry of pending.values()) settle(entry, new LocationError('SERVER_STOPPING', 503, 'Server is shutting down'));
+  pending.clear();
+  if (flushing) await flushing;
+}
+
+function sendError(res, error) {
+  const known = Number.isInteger(error.status) && error.status >= 400 && error.status < 600;
+  logger.warn('Location request rejected', { code: known ? error.code : 'LOCATION_FAILED' });
+  return res.status(known ? error.status : 503).json({
+    message: known ? error.message : 'Location service unavailable',
+    error: known ? error.code : 'LOCATION_FAILED',
+  });
+}
+
 export const updateLocation = async (req, res) => {
-	try {
-		const { tripId } = req.params;
-		const { lat, lng, speed = 0, heading = 0, vehicleName, vehicleType } = req.body;
-		const authUser = await getAuthenticatedUser(req, tripId);
-
-		if (!authUser) {
-			return res.status(401).json({ message: "Authenticated user not found" });
-		}
-
-		if (lat === undefined || lng === undefined) {
-			return res.status(400).json({ message: "lat and lng are required" });
-		}
-
-		// Validate coordinates
-		const coordsValidation = validateCoordinates(lat, lng);
-		if (!coordsValidation.valid) {
-			logger.warn('Invalid coordinates received', { error: coordsValidation.error, userId, lat, lng });
-			return res.status(400).json({ message: coordsValidation.error });
-		}
-
-		const trip = await Trip.findById(tripId);
-		if (!trip || trip.status !== "active") {
-			return res.status(404).json({ message: "Trip not found or inactive" });
-		}
-
-		const user = await User.findOne({ _id: authUser._id, tripId });
-		if (!user) {
-			return res.status(404).json({ message: "User not found in this trip" });
-		}
-
-		const sanitizedVehicleName = sanitizeVehicleName(vehicleName);
-		const normalizedVehicleType = typeof vehicleType === 'string' ? vehicleType.toLowerCase() : null;
-		const validVehicleTypes = new Set(['car', 'bike', 'others']);
-
-		if (vehicleName || vehicleType) {
-			if (!sanitizedVehicleName || !normalizedVehicleType || !validVehicleTypes.has(normalizedVehicleType)) {
-				return res.status(400).json({ message: 'Invalid vehicle information' });
-			}
-		}
-
-		if (sanitizedVehicleName && normalizedVehicleType && !user.vehicleId) {
-			const vehicle = await Vehicle.create({
-				tripId,
-				vehicleName: sanitizedVehicleName,
-				type: normalizedVehicleType,
-			});
-			user.vehicleId = vehicle._id;
-			await user.save({ validateModifiedOnly: true });
-		}
-
-		const now = new Date();
-		const validatedSpeed = validateSpeed(speed);
-		const validatedHeading = validateHeading(heading);
-
-		const payload = {
-			tripId: trip._id.toString(),
-			userId: user._id,
-			lat: coordsValidation.lat,
-			lng: coordsValidation.lng,
-			speed: validatedSpeed,
-			heading: validatedHeading,
-			lastLocationUpdate: now,
-		};
-
-		pendingLocationUpdates.set(String(user._id), payload);
-		scheduleFlush(req.app.get('io'));
-
-		return res.status(202).json({
-			message: "Location accepted",
-			user: {
-				userId: user._id,
-				username: user.username,
-				location: { lat: payload.lat, lng: payload.lng },
-				speed: payload.speed,
-				heading: payload.heading,
-				lastLocationUpdate: now,
-				vehicleId: user.vehicleId,
-			},
-		});
-	} catch (error) {
-		logger.error('Error updating location', { error: error.message, userId: req.body.userId });
-		return res.status(500).json({ message: "Error updating location", error: error.message });
-	}
+  try {
+    const location = await ingestLocation(req.user, req.params.tripId, req.body, req.app.get('io'));
+    return res.status(200).json({ message: 'Location persisted', location });
+  } catch (error) { return sendError(res, error); }
 };
 
-//  get all users’ live positions for a trip (cached, marks stale)
+async function readMembers(req) {
+  const tripId = validateTripId(req.params.tripId);
+  await assertCredentialActive(req.user);
+  const member = await User.exists({ tripId, authSub: req.user.googleId }).maxTimeMS(2000);
+  if (!member) throw new LocationError('FORBIDDEN', 403, 'Not a trip participant');
+  const users = await User.find({ tripId }).populate('vehicleId')
+    .select('username isHost location speed heading lastLocationUpdate observedAt locationVersion membershipEpoch vehicleId')
+    .maxTimeMS(3000).lean();
+  return { tripId, users };
+}
+
+function hydrate(user) {
+  return {
+    userId: String(user._id), username: user.username, isHost: user.isHost,
+    vehicle: user.vehicleId ? { id: String(user.vehicleId._id), vehicleName: user.vehicleId.vehicleName, type: user.vehicleId.type } : null,
+    online: Boolean(user.lastLocationUpdate && Date.now() - new Date(user.lastLocationUpdate).getTime() <= 25000),
+  };
+}
+
 export const getTripLiveLocations = async (req, res) => {
-	try {
-		const { tripId } = req.params;
-		const authUser = await getAuthenticatedUser(req, tripId);
-
-		if (!authUser) {
-			return res.status(401).json({ message: "Authenticated user not found" });
-		}
-
-		if (String(authUser.tripId) !== String(tripId)) {
-			return res.status(403).json({ message: "Forbidden" });
-		}
-
-		const trip = await Trip.findById(tripId);
-		if (!trip) {
-			return res.status(404).json({ message: "Trip not found" });
-		}
-
-		if (redis) {
-			try {
-				const cached = await redis.get(cacheKeys.locations(tripId));
-				if (cached) {
-					return res.status(200).json(JSON.parse(cached));
-				}
-			} catch (err) {
-				logger.warn('Redis read failed', { error: err.message, tripId });
-			}
-		}
-
-		const users = await User.find({ tripId })
-			.populate("vehicleId")
-			.select("username isHost location speed heading lastLocationUpdate vehicleId");
-
-		const response = {
-			tripId,
-			locations: hydrateLocations(users),
-		};
-
-		if (redis) {
-			try {
-				await redis.set(cacheKeys.locations(tripId), JSON.stringify(response), 'EX', CACHE_TTL_SECONDS);
-			} catch (err) {
-				logger.warn('Redis write failed', { error: err.message, tripId });
-			}
-		}
-
-		return res.status(200).json(response);
-	} catch (error) {
-		logger.error('Error fetching live locations', { error: error.message, tripId: req.params.tripId });
-		return res.status(500).json({ message: "Error fetching live locations", error: error.message });
-	}
+  try {
+    const { tripId, users } = await readMembers(req);
+    return res.json({ tripId, locations: users.map((user) => ({
+      ...hydrate(user), location: user.location, speed: user.speed, heading: user.heading,
+      lastLocationUpdate: user.lastLocationUpdate, observedAt: user.observedAt,
+      locationVersion: user.locationVersion, membershipEpoch: user.membershipEpoch,
+    })) });
+  } catch (error) { return sendError(res, error); }
 };
 
-// list joined users + vehicle info (cached)
 export const getTripParticipants = async (req, res) => {
-	try {
-		const { tripId } = req.params;
-		const authUser = await getAuthenticatedUser(req, tripId);
-
-		if (!authUser) {
-			return res.status(401).json({ message: "Authenticated user not found" });
-		}
-
-		if (String(authUser.tripId) !== String(tripId)) {
-			return res.status(403).json({ message: "Forbidden" });
-		}
-
-		if (redis) {
-			try {
-				const cached = await redis.get(cacheKeys.participants(tripId));
-				if (cached) {
-					return res.status(200).json(JSON.parse(cached));
-				}
-			} catch (err) {
-				logger.warn('Redis read failed', { error: err.message, tripId });
-			}
-		}
-
-		const users = await User.find({ tripId })
-			.populate("vehicleId")
-			.select("username isHost vehicleId lastLocationUpdate");
-
-		const response = {
-			tripId,
-			count: users.length,
-			participants: hydrateParticipants(users).map((participant) => ({
-				...participant,
-				online: isOnline(users.find((u) => String(u._id) === String(participant.userId))?.lastLocationUpdate),
-			})),
-		};
-
-		if (redis) {
-			try {
-				await redis.set(cacheKeys.participants(tripId), JSON.stringify(response), 'EX', CACHE_TTL_SECONDS);
-			} catch (err) {
-				logger.warn('Redis write failed', { error: err.message, tripId });
-			}
-		}
-
-		return res.status(200).json(response);
-	} catch (error) {
-		logger.error('Error fetching participants', { error: error.message, tripId: req.params.tripId });
-		return res.status(500).json({ message: "Error fetching participants", error: error.message });
-	}
+  try {
+    const { tripId, users } = await readMembers(req);
+    return res.json({ tripId, count: users.length, participants: users.map(hydrate) });
+  } catch (error) { return sendError(res, error); }
 };

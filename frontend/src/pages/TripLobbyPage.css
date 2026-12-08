@@ -75,6 +75,98 @@
   font-weight: 700;
 }
 
+.lobby-page__code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.lobby-page__copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  margin-top: 0.4rem;
+  border: 1px solid hsl(var(--border));
+  border-radius: 0.5rem;
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+}
+
+.lobby-page__copy:hover {
+  background: hsl(var(--primary) / 0.15);
+}
+
+.lobby-page__banner {
+  margin: 0;
+  padding: 0.65rem 0.8rem;
+  border-radius: 0.8rem;
+  border: 1px solid hsl(38 92% 50% / 0.45);
+  background: hsl(38 92% 50% / 0.14);
+  color: hsl(28 70% 30%);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.lobby-page__loading {
+  margin: 0;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.lobby-page__actions {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
+}
+
+.lobby-page__action {
+  width: 100%;
+  border: 0;
+  border-radius: 0.75rem;
+  padding: 0.75rem;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  font-weight: 700;
+  box-shadow: var(--shadow-card);
+}
+
+.lobby-page__action--ghost {
+  border: 1px solid hsl(var(--border));
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  box-shadow: none;
+}
+
+.lobby-page__ended {
+  text-align: center;
+}
+
+.lobby-page__ended .lobby-page__kicker {
+  margin-bottom: 0.35rem;
+}
+
+.lobby-page__ended-title {
+  margin: 0 0 0.4rem;
+  font-size: 1.05rem;
+}
+
+.lobby-page__ended-copy {
+  margin: 0 0 0.9rem;
+  font-size: 0.85rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.lobby-page__empty {
+  margin: 0;
+  font-size: 0.85rem;
+  color: hsl(var(--muted-foreground));
+}
+
 .lobby-page__status-row {
   display: flex;
   align-items: center;
@@ -151,6 +243,11 @@
   color: hsl(var(--primary-foreground));
   font-weight: 800;
   box-shadow: var(--shadow-card);
+}
+
+.lobby-page__start:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
 }
 
 .lobby-page__hint {

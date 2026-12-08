@@ -29,6 +29,14 @@ const tripSchema = new mongoose.Schema({
     enum: ["solo", "group"],
     default: "solo",
   },
+  // Shared write fence for membership, lifecycle and telemetry transactions.
+  revision: {
+    type: Number,
+    required: true,
+    default: 0,
+    min: 0,
+    validate: Number.isSafeInteger,
+  },
   hasStarted: {
     type: Boolean,
     default: false,

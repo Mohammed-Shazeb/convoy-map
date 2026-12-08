@@ -1,107 +1,80 @@
-// Coordinate validation utility
+export class ValidationError extends Error {
+  constructor(message, code = 'INVALID_PAYLOAD') {
+    super(message);
+    this.name = 'ValidationError';
+    this.status = 400;
+    this.code = code;
+  }
+}
+
 export const validateCoordinates = (lat, lng) => {
-  const latNum = Number(lat);
-  const lngNum = Number(lng);
-  
-  if (Number.isNaN(latNum) || Number.isNaN(lngNum)) {
-    return { valid: false, error: 'Coordinates must be valid numbers' };
-  }
-  
-  if (latNum < -90 || latNum > 90) {
-    return { valid: false, error: 'Latitude must be between -90 and 90' };
-  }
-  
-  if (lngNum < -180 || lngNum > 180) {
-    return { valid: false, error: 'Longitude must be between -180 and 180' };
-  }
-  
-  if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+  if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
     return { valid: false, error: 'Coordinates must be finite numbers' };
   }
-  
-  return { valid: true, lat: latNum, lng: lngNum };
+  if (lat < -90 || lat > 90) return { valid: false, error: 'Latitude must be between -90 and 90' };
+  if (lng < -180 || lng > 180) return { valid: false, error: 'Longitude must be between -180 and 180' };
+  return { valid: true, lat, lng };
 };
 
-// Username sanitization
-export const sanitizeUsername = (username) => {
-  if (!username || typeof username !== 'string') {
-    return null;
-  }
-  
-  const trimmed = username.trim();
-  
-  // Max 50 characters, alphanumeric, spaces, underscores, hyphens
-  if (trimmed.length === 0 || trimmed.length > 50) {
-    return null;
-  }
-  
-  if (!/^[a-zA-Z0-9_\- ]+$/.test(trimmed)) {
-    return null;
-  }
-  
-  return trimmed;
+export const sanitizeUsername = (value) => {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  return name.length > 0 && name.length <= 50 && /^[a-zA-Z0-9_\- ]+$/.test(name) ? name : null;
 };
 
-// Vehicle name sanitization
-export const sanitizeVehicleName = (name) => {
-  if (!name || typeof name !== 'string') {
-    return null;
-  }
-  
-  const trimmed = name.trim();
-  
-  // Max 100 characters, alphanumeric, spaces, underscores, hyphens
-  if (trimmed.length === 0 || trimmed.length > 100) {
-    return null;
-  }
-  
-  if (!/^[a-zA-Z0-9_\- ]+$/.test(trimmed)) {
-    return null;
-  }
-  
-  return trimmed;
+export const sanitizeVehicleName = (value) => {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  return name.length > 0 && name.length <= 100 && /^[a-zA-Z0-9_\- ]+$/.test(name) ? name : null;
 };
 
-// Location string validation (source/destination)
-export const sanitizeLocation = (location) => {
-  if (!location || typeof location !== 'string') {
-    return null;
-  }
-  
-  const trimmed = location.trim();
-  
-  if (trimmed.length === 0 || trimmed.length > 255) {
-    return null;
-  }
-  
-  // Allow alphanumeric, spaces, commas, periods, hyphens
-  if (!/^[a-zA-Z0-9\s,.\-()&]+$/.test(trimmed)) {
-    return null;
-  }
-  
-  return trimmed;
+export const sanitizeLocation = (value) => {
+  if (typeof value !== 'string') return null;
+  const location = value.trim();
+  return location.length > 0 && location.length <= 255 && /^[a-zA-Z0-9\s,.\-()&]+$/.test(location) ? location : null;
 };
 
-// Speed validation
 export const validateSpeed = (speed) => {
-  const speedNum = Number(speed) || 0;
-  
-  if (speedNum < 0 || speedNum > 500) {
-    return 0; // Default to 0 if invalid
+  if (typeof speed !== 'number' || !Number.isFinite(speed) || speed < 0) {
+    throw new ValidationError('Speed must be a finite, nonnegative number in km/h');
   }
-  
-  return Math.round(speedNum * 100) / 100; // 2 decimal places
+  return speed;
 };
 
-// Heading validation (0-360 degrees)
 export const validateHeading = (heading) => {
-  const headingNum = Number(heading) || 0;
-  
-  if (Number.isNaN(headingNum) || !Number.isFinite(headingNum)) {
-    return 0;
+  if (typeof heading !== 'number' || !Number.isFinite(heading) || heading < 0 || heading > 360) {
+    throw new ValidationError('Heading must be a finite number between 0 and 360');
   }
-  
-  // Normalize to 0-360 range
-  const normalized = headingNum % 360;
-  return normalized < 0 ? normalized + 360 : normalized;
+  return heading;
 };
+
+export function validateTripId(tripId) {
+  if (typeof tripId !== 'string' || !/^[a-fA-F0-9]{24}$/.test(tripId)) {
+    throw new ValidationError('Invalid trip ID', 'INVALID_TRIP_ID');
+  }
+  return tripId.toLowerCase();
+}
+
+export function validateTelemetry(data, now = Date.now()) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new ValidationError('Telemetry must be an object');
+  }
+  const coordinates = validateCoordinates(data.lat, data.lng);
+  if (!coordinates.valid) throw new ValidationError(coordinates.error);
+  const observedAt = typeof data.observedAt === 'number'
+    ? data.observedAt
+    : typeof data.observedAt === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(data.observedAt)
+      ? Date.parse(data.observedAt)
+      : NaN;
+  if (!Number.isSafeInteger(observedAt) || observedAt > now + 5000 || observedAt < now - 30000) {
+    throw new ValidationError('Observation must be within 30 seconds past and 5 seconds future', 'INVALID_OBSERVED_AT');
+  }
+  return {
+    lat: coordinates.lat,
+    lng: coordinates.lng,
+    speed: validateSpeed(data.speed),
+    heading: validateHeading(data.heading),
+    observedAt,
+    receivedAt: now,
+  };
+}

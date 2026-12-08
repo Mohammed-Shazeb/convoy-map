@@ -17,10 +17,9 @@ import { useNavigate } from 'react-router-dom';
 import convoyLogo from '../assets/convoy-logo.png';
 import {
   getStoredAuthProfile,
-  getStoredAuthToken,
+  getScopedStorageKey,
   googleLogin,
-  storeAuthSession,
-  clearAuthSession,
+  logout,
 } from '../services/api.js';
 import 'leaflet/dist/leaflet.css';
 import './HomePage.css';
@@ -58,15 +57,17 @@ function createVehicleIcon(color, label) {
 function HomePage() {
   const navigate = useNavigate();
   const googleClientIdConfigured = Boolean((import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim());
-  const [username, setUsername] = useState(localStorage.getItem('convoy_username') || '');
+  const usernameKey = getScopedStorageKey('convoy_username');
+  const [username, setUsername] = useState(localStorage.getItem(usernameKey) || '');
   const [authProfile, setAuthProfile] = useState(() => getStoredAuthProfile());
-  const [authToken, setAuthToken] = useState(() => getStoredAuthToken());
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [authError, setAuthError] = useState('');
   const [sheetOpen, setSheetOpen] = useState(false);
   const [travelMode, setTravelMode] = useState('solo');
   const [mapReady, setMapReady] = useState(false);
 
-  const isSignedIn = Boolean(authToken);
+  // Cached profile drives UX only; the server authorizes the session cookie.
+  const isSignedIn = Boolean(authProfile);
 
   useEffect(() => {
     const timer = setTimeout(() => setMapReady(true), 250);
@@ -81,7 +82,7 @@ function HomePage() {
   const persistUsername = () => {
     const trimmedUsername = username.trim();
     if (trimmedUsername) {
-      localStorage.setItem('convoy_username', trimmedUsername);
+      localStorage.setItem(usernameKey, trimmedUsername);
     }
     return trimmedUsername;
   };
@@ -106,16 +107,10 @@ function HomePage() {
     try {
       setAuthError('');
       const data = await googleLogin({ credential: credentialResponse.credential });
-      storeAuthSession({
-        token: credentialResponse.credential,
-        expiresAt: data.expiresAt,
-        profile: data.profile,
-      });
-      setAuthToken(credentialResponse.credential);
       setAuthProfile(data.profile);
       if (data.profile?.name) {
         setUsername(data.profile.name);
-        localStorage.setItem('convoy_username', data.profile.name);
+        localStorage.setItem(getScopedStorageKey('convoy_username'), data.profile.name);
       }
     } catch (err) {
       setAuthError(err.message);
@@ -131,11 +126,19 @@ function HomePage() {
     setSheetOpen(true);
   };
 
-  const handleLogout = () => {
-    clearAuthSession();
-    setAuthToken('');
-    setAuthProfile(null);
+  const handleLogout = async () => {
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
     setAuthError('');
+    try {
+      await logout();
+      setAuthProfile(null);
+      setSheetOpen(false);
+    } catch (err) {
+      setAuthError(`Could not log out. Please try again. ${err.message}`);
+    } finally {
+      setIsLoggingOut(false);
+    }
   };
 
   return (
@@ -149,7 +152,11 @@ function HomePage() {
             attributionControl={false}
             className="home-page__map"
           >
-            <TileLayer url="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png" />
+            <TileLayer
+              url="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+              maxNativeZoom={16}
+              maxZoom={19}
+            />
             <Polyline
               positions={ROUTE_COORDS}
               pathOptions={{
@@ -178,8 +185,8 @@ function HomePage() {
           <span className="home-page__brand-name">Convoy</span>
           <div className="home-page__topbar-actions">
             {isSignedIn ? (
-              <button type="button" className="home-page__logout" onClick={handleLogout}>
-                Log out
+              <button type="button" className="home-page__logout" onClick={handleLogout} disabled={isLoggingOut}>
+                {isLoggingOut ? 'Logging out…' : 'Log out'}
               </button>
             ) : googleClientIdConfigured ? (
               <GoogleLogin
@@ -242,11 +249,11 @@ function HomePage() {
                 <p className="home-page__auth-note">Sign in with Google to create or join trips</p>
               )}
               {!googleClientIdConfigured ? (
-                <p className="error" style={{ margin: 0 }}>
+                <p className="error" style={{ margin: 0 }} role="alert">
                   Google sign-in is not configured. Set VITE_GOOGLE_CLIENT_ID in frontend .env.
                 </p>
               ) : null}
-              {authError ? <p className="error" style={{ marginTop: '6px' }}>{authError}</p> : null}
+              {authError ? <p className="error" style={{ marginTop: '6px' }} role="alert">{authError}</p> : null}
             </div>
 
           </div>
@@ -331,6 +338,7 @@ function SegmentButton({ icon, label, active, onClick }) {
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={`home-page__segment ${active ? 'home-page__segment--active' : ''}`}
     >
       {icon}

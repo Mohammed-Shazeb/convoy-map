@@ -10,11 +10,14 @@ const vehicleSchema = new mongoose.Schema({
     type: String,
     required: true,
     trim: true,
+    minlength: 1,
+    maxlength: 100,
   },
   type: {
     type: String,
     required: true,
     trim: true,
+    enum: ['car', 'bike', 'others'],
   },
 }, { timestamps: true });
 

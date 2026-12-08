@@ -3,6 +3,8 @@
 ConvoyMap is a real-time trip coordination app. Create a trip, share a code, and track your convoy live on a shared map with Socket.io updates.
 [video from linkedIn](https://www.linkedin.com/feed/update/urn:li:activity:7471452632818118656/)
 
+For an implementation-oriented architecture, data model, API/event contracts, file index, operational commands, and known caveats, read [CONTEXT.md](./CONTEXT.md) before navigating the source tree. For the visual design, screen layouts, orientation, typography, interaction states, and UI behavior, read [UI_CONTEXT.md](./UI_CONTEXT.md).
+
 ## Features
 - Google sign-in (ID token based)
 - Create solo or group trips
@@ -44,6 +46,23 @@ VITE_API_BASE_URL=http://localhost:9080/api
 VITE_SOCKET_URL=http://localhost:9080
 VITE_GOOGLE_CLIENT_ID=<google-client-id>
 ```
+
+The value of `GOOGLE_CLIENT_ID` and `VITE_GOOGLE_CLIENT_ID` must be the same
+Google **Web application** client ID. In Google Cloud Console, add every URL
+used to open the frontend under **Authorized JavaScript origins**, including:
+
+```
+http://localhost:5173
+http://localhost:3000
+```
+
+Do not add a path such as `/login`; Google expects the origin only. If Vite
+selects another port, add that exact origin and update `FRONTEND_URL` to match.
+
+The backend requires a reachable Redis instance because sessions and Socket.io
+use Redis. `REDIS_URL` must be a complete, current connection URL (for example
+the TLS URL supplied by your Redis provider). A stale or invalid hostname will
+prevent the backend from starting, so the API will not listen on port `9080`.
 
 ## Install
 From the repo root:
