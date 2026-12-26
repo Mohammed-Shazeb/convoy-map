@@ -122,7 +122,7 @@ function VehicleMarker({ member }) {
   const color = member.isOnline ? member.color : '#9ca3af';
   const icon = useMemo(() => createVehicleIcon(color, member.username), [color, member.username]);
   return (
-    <MovingMarker position={member.coords} fresh={member.isOnline} icon={icon}>
+    <MovingMarker position={member.coords} fresh={member.isOnline} local={member.isYou} icon={icon}>
       <Popup>
         <span className="trip-page__popup-name">{member.username}</span>
         {' - '}{member.vehicle?.type || 'vehicle'}
@@ -592,7 +592,7 @@ function TripLivePage() {
       if (!active || !pending || connectionState === 'blocked') return;
       const remaining = SEND_INTERVAL_MS - (Date.now() - lastLocationSentAtRef.current);
       if (remaining > 0 || sendingLocationRef.current) {
-        retry = setTimeout(flush, Math.max(100, remaining));
+        retry = setTimeout(flush, Math.max(30, remaining));
         return;
       }
       const position = pending;
@@ -694,13 +694,16 @@ function TripLivePage() {
       });
     });
 
+    // The local map can follow the device immediately while peers await confirmation.
+    const self = memberById.get(String(currentUserId));
+    if (self && currentCoords && geoState === 'ok') self.coords = currentCoords;
     const entries = Array.from(memberById.values());
 
     return entries.map((member, index) => ({
       ...member,
       color: member.color || MEMBER_COLORS[index % MEMBER_COLORS.length],
     }));
-  }, [participants, liveLocations, currentUserId, nowMs]);
+  }, [participants, liveLocations, currentUserId, nowMs, currentCoords, geoState]);
 
   const me = useMemo(() => members.find((member) => member.isYou) || null, [members]);
 

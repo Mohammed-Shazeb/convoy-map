@@ -7,7 +7,7 @@ import { validateTelemetry, validateTripId } from '../utils/validation.js';
 import { logger } from '../utils/logger.js';
 import { beginTripOperation, broadcastRoom } from '../services/realtime.js';
 
-const FLUSH_MS = 250;
+const FLUSH_MS = 60;
 const MAX_BATCH = 128;
 const MAX_PENDING = 512;
 const POSTCOMMIT_CONCURRENCY = 16;

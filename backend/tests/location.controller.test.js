@@ -135,9 +135,9 @@ afterEach(async () => {
 });
 
 describe('confirmed monotonic telemetry', () => {
-  test('automatically commits a small batch after 250 ms instead of waiting seconds', async () => {
+  test('automatically commits a small batch after 60 ms', async () => {
     const { promise } = await queue(sample());
-    await vi.advanceTimersByTimeAsync(249);
+    await vi.advanceTimersByTimeAsync(59);
     expect(mocks.bulkWrite).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await expect(promise).resolves.toMatchObject({ userId });

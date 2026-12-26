@@ -1,5 +1,5 @@
 export const STALE_AFTER_MS = 25000;
-export const SEND_INTERVAL_MS = 2000;
+export const SEND_INTERVAL_MS = 1200;
 
 export function normalizeLocation(entry) {
   if (!entry) return null;
