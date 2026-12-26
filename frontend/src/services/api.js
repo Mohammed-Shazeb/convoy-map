@@ -36,7 +36,7 @@ export function getScopedStorageKey(baseKey) {
 
 async function request(path, options = {}) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+  const timeout = setTimeout(() => controller.abort(), path.endsWith('/location') ? 6000 : 20000);
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,

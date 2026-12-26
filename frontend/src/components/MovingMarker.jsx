@@ -21,7 +21,7 @@ export default function MovingMarker({ position, fresh, icon, children }) {
     let frame;
     const start = performance.now();
     const tick = (now) => {
-      const progress = Math.min(1, (now - start) / 800);
+      const progress = Math.min(1, (now - start) / 1900);
       marker.setLatLng(interpolatePosition(from, target, progress));
       if (progress < 1) frame = requestAnimationFrame(tick);
     };

@@ -112,7 +112,7 @@ function FlyToTarget({ lat, lng }) {
   const map = useMap();
 
   useEffect(() => {
-    map.flyTo([lat, lng], 11, { duration: 1 });
+    map.flyTo([lat, lng], Math.max(map.getZoom(), 16), { duration: 1 });
   }, [lat, lng, map]);
 
   return null;
@@ -201,6 +201,7 @@ function TripLivePage() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [flyTarget, setFlyTarget] = useState(null);
+  const centeredTrip = useRef(null);
   const [mapTheme, setMapTheme] = useState('dark');
   const [osrmRouteCoords, setOsrmRouteCoords] = useState([]);
   const [routeCenter, setRouteCenter] = useState(null);
@@ -217,6 +218,7 @@ function TripLivePage() {
   const [autoGeocodedDest, setAutoGeocodedDest] = useState(null);
   const socketRef = useRef(null);
   const lastLocationSentAtRef = useRef(0);
+  const lastUpload = useRef(null);
   const copyTimerRef = useRef(null);
 
   const currentParticipant = useMemo(
@@ -543,7 +545,10 @@ function TripLivePage() {
       if (!currentUserId || ended || connectionState === 'blocked' || sendingLocationRef.current) return;
 
       const now = Date.now();
+      const observedAt = Math.trunc(position.timestamp);
+      if (lastUpload.current?.tripId === tripId && observedAt <= lastUpload.current.observedAt) return;
       if (now - lastLocationSentAtRef.current < SEND_INTERVAL_MS) return;
+      lastUpload.current = { tripId, observedAt };
       lastLocationSentAtRef.current = now;
       sendingLocationRef.current = true;
 
@@ -557,7 +562,7 @@ function TripLivePage() {
 
       try {
         const socket = socketRef.current;
-        if (socket?.connected && socket.convoyJoined) {
+        if (socket?.connected && socket.convoyJoined && socket.io?.engine?.transport?.name !== 'polling') {
           const result = await socket.timeout(16000).emitWithAck('send-location', { tripId, ...payload });
           if (!result?.ok) throw new Error(result?.error || 'Location was not confirmed');
         } else {
@@ -579,6 +584,21 @@ function TripLivePage() {
 
     let active = true;
     let sampling = false;
+    let pending;
+    let retry;
+    let newest = 0;
+    const flush = () => {
+      clearTimeout(retry);
+      if (!active || !pending || connectionState === 'blocked') return;
+      const remaining = SEND_INTERVAL_MS - (Date.now() - lastLocationSentAtRef.current);
+      if (remaining > 0 || sendingLocationRef.current) {
+        retry = setTimeout(flush, Math.max(100, remaining));
+        return;
+      }
+      const position = pending;
+      pending = null;
+      if (Date.now() - position.timestamp <= 10000) void publishLocation(position);
+    };
     const accept = (position) => {
       if (!active) return;
       const coords = normalizeLocation({ lat: position.coords.latitude, lng: position.coords.longitude });
@@ -586,13 +606,23 @@ function TripLivePage() {
         setGeoState('unavailable');
         return;
       }
+      if (position.timestamp <= newest) return;
+      newest = position.timestamp;
       setGpsAccuracy(Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : null);
       setCurrentCoords(coords);
+      if (centeredTrip.current !== tripId) {
+        centeredTrip.current = tripId;
+        setFlyTarget({ lat: coords[0], lng: coords[1] });
+      }
       setGeoState('ok');
-      void publishLocation(position);
+      pending = position;
+      flush();
     };
     const failure = (geoError) => {
-      if (active) setGeoState(geoError.code === 1 ? 'denied' : 'unavailable');
+      if (active) {
+        pending = null;
+        setGeoState(geoError.code === 1 ? 'denied' : 'unavailable');
+      }
     };
     const options = { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 };
     const watchId = navigator.geolocation.watchPosition(accept, failure, options);
@@ -610,10 +640,11 @@ function TripLivePage() {
     return () => {
       active = false;
       clearInterval(timer);
+      clearTimeout(retry);
       document.removeEventListener('visibilitychange', sample);
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [ended, bootState, currentUserId, publishLocation]);
+  }, [ended, bootState, currentUserId, publishLocation, connectionState, tripId]);
 
   useEffect(
     () => () => {
@@ -826,7 +857,7 @@ function TripLivePage() {
     <main className="trip-page">
       <MapContainer
         center={mapCenter}
-        zoom={8}
+        zoom={15}
         zoomControl={false}
         className="trip-page__map"
       >
