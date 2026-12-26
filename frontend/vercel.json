@@ -1,0 +1,12 @@
+{
+  "rewrites": [
+    { "source": "/api/:path*", "destination": "https://convoymap-live-api-3297.onrender.com/api/:path*" },
+    { "source": "/socket.io/:path*", "destination": "https://convoymap-live-api-3297.onrender.com/socket.io/:path*" },
+    { "source": "/healthz", "destination": "https://convoymap-live-api-3297.onrender.com/healthz" },
+    { "source": "/((?!assets/|api/|socket.io/|healthz|.*\\.).*)", "destination": "/index.html" }
+  ],
+  "headers": [
+    { "source": "/(.*)", "headers": [{ "key": "Cross-Origin-Opener-Policy", "value": "same-origin-allow-popups" }] },
+    { "source": "/(api|socket.io|healthz)(.*)", "headers": [{ "key": "Cache-Control", "value": "private, no-store" }] }
+  ]
+}

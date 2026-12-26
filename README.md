@@ -181,7 +181,8 @@ For authenticated load testing, use [`load-telemetry.mjs`](backend/scripts/load-
 ## Deployment considerations
 
 - Serve the application over **HTTPS** so browser location access and production session cookies work correctly.
-- Set production API and Socket.IO URLs when building the frontend. Configure the backend's `FRONTEND_URL`, Google origins, and `NODE_ENV=production` for the deployment.
+- For a single origin, build the frontend and set `SERVE_FRONTEND=true` on the Node server. Keep `frontend/dist` alongside `backend`. The build maps missing or loopback endpoints to `/api` and the current Socket.IO origin. For a separate backend, supply its HTTPS API and Socket.IO URLs at build time.
+- Set `NODE_ENV=production` and `FRONTEND_URL` to the exact HTTPS frontend origin without a trailing slash. Register that origin with Google before testing sign-in.
 - Keep the frontend and API on a compatible same-site deployment for the current `SameSite=Lax` session cookies. Independently hosted cross-site domains need a deliberate authentication configuration review.
 - Use a transaction-capable MongoDB deployment, required indexes, and a reliable Redis service. Monitor `/healthz` and restart unhealthy backend instances after restoring their dependencies.
 - Verify location accuracy, network recovery, and background or locked-screen behavior on physical phones. Mobile browsers may suspend a background page, so continuous background tracking is not guaranteed.

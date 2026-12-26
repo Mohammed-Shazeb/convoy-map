@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import { createServer } from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Server } from 'socket.io';
 import { initializeRealtime, assertRealtimeReady, realtimeReady, drainRealtime, beginTripOperation } from './services/realtime.js';
 import cors from 'cors';
@@ -200,7 +200,10 @@ export function createApplication() {
     maxHttpBufferSize: 8192,
     allowRequest: (req, callback) => {
       const origin = req.headers.origin;
-      callback(null, Boolean(origin && allowedOrigins.has(origin)) || (!origin && /^Bearer\s+\S+$/.test(req.headers.authorization || '')));
+      const sameOriginPolling = !origin && req.headers['sec-fetch-site'] === 'same-origin' &&
+        req.method === 'GET' && req._query?.transport === 'polling';
+      callback(null, Boolean(origin && allowedOrigins.has(origin)) || sameOriginPolling ||
+        (!origin && /^Bearer\s+\S+$/.test(req.headers.authorization || '')));
     },
   });
   app.set('io', io);
@@ -217,12 +220,27 @@ export function createApplication() {
     const ready = mongoose.connection.readyState === 1 && getRedisClient()?.status === 'ready' && realtimeReady(io);
     res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'unavailable' });
   });
+  if (process.env.SERVE_FRONTEND === 'true') {
+    const dist = fileURLToPath(new URL('../frontend/dist/', import.meta.url));
+    app.use('/api', (_req, res) => res.sendStatus(404));
+    app.use(express.static(dist));
+    app.get('/{*path}', (req, res, next) => {
+      if (!req.accepts('html') || req.path.includes('.')) return next();
+      res.sendFile('index.html', { root: dist });
+    });
+  }
   app.use(errorHandler);
   registerSocketHandlers(io);
   return { app, io, httpServer };
 }
 
 export async function startServer() {
+  if (process.env.NODE_ENV === 'production') {
+    const origin = new URL(process.env.FRONTEND_URL);
+    if (origin.protocol !== 'https:' || origin.origin !== process.env.FRONTEND_URL) {
+      throw new Error('FRONTEND_URL must be an HTTPS origin in production');
+    }
+  }
   let stage = 'configuration';
   const { io, httpServer } = createApplication();
   let subscriber;
