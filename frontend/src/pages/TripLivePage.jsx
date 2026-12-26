@@ -206,6 +206,8 @@ function TripLivePage() {
   const [osrmRouteCoords, setOsrmRouteCoords] = useState([]);
   const [routeCenter, setRouteCenter] = useState(null);
   const [currentCoords, setCurrentCoords] = useState(null);
+  const [motion, setMotion] = useState({});
+  const lastSample = useRef(0);
   const [gpsAccuracy, setGpsAccuracy] = useState(null);
   const sendingLocationRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -526,12 +528,19 @@ function TripLivePage() {
       setLiveLocations((previous) => mergeLocations([...previous, incoming]));
     };
 
+    const handleMotion = (sample) => {
+      if (!sample?.userId || !normalizeLocation(sample) || !Number.isFinite(sample.observedAt)) return;
+      setMotion(previous => previous[sample.userId]?.observedAt >= sample.observedAt
+        ? previous : { ...previous, [sample.userId]: sample });
+    };
+    socket.on('motion-sample', handleMotion);
     socket.on('participants-updated', handleParticipants);
     socket.on('trip-ended', handleTripEnded);
     socket.on('receive-location', handleLocation);
 
     return () => {
       unbindConnection();
+      socket.off('motion-sample', handleMotion);
       socket.off('participants-updated', handleParticipants);
       socket.off('trip-ended', handleTripEnded);
       socket.off('receive-location', handleLocation);
@@ -615,6 +624,14 @@ function TripLivePage() {
         setFlyTarget({ lat: coords[0], lng: coords[1] });
       }
       setGeoState('ok');
+      const socket = socketRef.current;
+      if (socket?.connected && socket.convoyJoined && Date.now() - lastSample.current >= 460) {
+        lastSample.current = Date.now();
+        socket.volatile.emit('motion-sample', {
+          tripId, lat: coords[0], lng: coords[1], speed: 0, heading: 0,
+          observedAt: Math.trunc(position.timestamp),
+        });
+      }
       pending = position;
       flush();
     };
@@ -682,14 +699,18 @@ function TripLivePage() {
         isYou: currentUserId && String(currentUserId) === id,
       };
 
-      const coords = normalizeLocation(locationData);
+      const sample = motion[id];
+      const useSample = sample && sample.membershipEpoch === locationData.membershipEpoch &&
+        sample.observedAt > (Date.parse(locationData.observedAt) || 0) &&
+        Math.abs(nowMs - sample.observedAt) < 5000;
+      const coords = normalizeLocation(useSample ? sample : locationData);
       memberById.set(id, {
         ...base,
         vehicle: base.vehicle || locationData.vehicle || null,
         speed: locationData.speed ?? base.speed ?? 0,
         coords,
         color: base.color,
-        isOnline: isLocationFresh(locationData, nowMs),
+        isOnline: Boolean(useSample) || isLocationFresh(locationData, nowMs),
         lastLocationUpdate: locationData.lastLocationUpdate || null,
       });
     });
@@ -703,7 +724,7 @@ function TripLivePage() {
       ...member,
       color: member.color || MEMBER_COLORS[index % MEMBER_COLORS.length],
     }));
-  }, [participants, liveLocations, currentUserId, nowMs, currentCoords, geoState]);
+  }, [participants, liveLocations, currentUserId, nowMs, currentCoords, geoState, motion]);
 
   const me = useMemo(() => members.find((member) => member.isYou) || null, [members]);
 

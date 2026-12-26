@@ -17,7 +17,7 @@ import { ingestLocation, shutdownLocationQueue } from './controllers/location.co
 import { generalApiLimiter } from './middleware/rateLimit.middleware.js';
 import { errorHandler } from './middleware/error.middleware.js';
 import { verifyCredential, extractCredential, assertCredentialActive } from './middleware/auth.middleware.js';
-import { validateTripId, ValidationError } from './utils/validation.js';
+import { validateTripId, validateTelemetry, ValidationError } from './utils/validation.js';
 import { getRedisClient } from './utils/redisClient.js';
 import User from './models/user.model.js';
 import Trip from './models/trip.model.js';
@@ -161,6 +161,30 @@ export function registerSocketHandlers(io) {
 
     listen('join-trip-room', joinTrip);
     listen('subscribe-lobby', joinTrip);
+    // Transient GPS samples only. Durable acknowledgements still require a commit.
+    let lastSample = 0;
+    listen('motion-sample', async (data) => {
+      const tripId = validateTripId(data?.tripId);
+      if (!socket.rooms.has(tripId)) throw operationError('ROOM_NOT_JOINED');
+      const fix = validateTelemetry(data);
+      const now = Date.now();
+      if (now - lastSample < 350 || Math.abs(now - fix.observedAt) > 5000) return {};
+      lastSample = now;
+      const guard = beginTripOperation(io, tripId);
+      try {
+        const [member, active] = await Promise.all([
+          User.findOne({ tripId, authSub: user.googleId, telemetryEnabled: true }).maxTimeMS(1500).lean(),
+          Trip.exists({ _id: tripId, status: 'active', hasStarted: true }).maxTimeMS(1500),
+        ]);
+        if (!active || !member || !socket.rooms.has('membership:' + member._id)) throw operationError('FORBIDDEN');
+        guard.assertCurrent();
+        if (!closed && socket.rooms.has(tripId)) socket.to(tripId).emit('motion-sample', {
+          userId: String(member._id), membershipEpoch: member.membershipEpoch,
+          lat: fix.lat, lng: fix.lng, observedAt: fix.observedAt,
+        });
+        return {};
+      } finally { guard.close(); }
+    });
     listen('send-location', async (data) => {
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new ValidationError('Telemetry must be an object');
       const tripId = validateTripId(data.tripId);

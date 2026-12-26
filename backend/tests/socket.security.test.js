@@ -70,6 +70,16 @@ afterEach(async () => {
 });
 
 describe('real Socket.IO transport security', () => {
+  test('motion requires joined membership and ignores caller-supplied identity', async () => {
+    const sender = await client();
+    const peer = await client();
+    const fix = { tripId, lat: 28, lng: 77, speed: 0, heading: 0, observedAt: Date.now(), userId: 'spoof' };
+    expect((await sender.timeout(2000).emitWithAck('motion-sample', fix)).ok).toBe(false);
+    for (const s of [sender, peer]) expect((await s.timeout(2000).emitWithAck('join-trip-room', tripId)).ok).toBe(true);
+    const received = new Promise(resolve => peer.once('motion-sample', resolve));
+    expect((await sender.timeout(2000).emitWithAck('motion-sample', fix)).ok).toBe(true);
+    expect(await received).toEqual({ userId, membershipEpoch: 1, lat: 28, lng: 77, observedAt: fix.observedAt });
+  });
   test('rejects new connections when realtime subscriptions are unavailable', async () => {
     subscriber.status = 'end';
     await expect(client()).rejects.toMatchObject({ data: { code: 'REALTIME_UNAVAILABLE' } });

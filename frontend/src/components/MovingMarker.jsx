@@ -5,7 +5,7 @@ import { interpolatePosition } from '../utils/liveTracking.js';
 export default function MovingMarker({ position, fresh, local, icon, children }) {
   const markerRef = useRef(null);
   const previousArrival = useRef(0);
-  const cadence = useRef(local ? 500 : 1450);
+  const cadence = useRef(520);
   const [initialPosition] = useState(position);
   const [lat, lng] = position;
   useEffect(() => {
@@ -28,7 +28,7 @@ export default function MovingMarker({ position, fresh, local, icon, children })
     }
     let frame;
     const duration = local ? Math.min(950, cadence.current * 1.08)
-      : Math.max(1500, Math.min(2800, cadence.current * 1.45));
+      : Math.max(540, Math.min(1800, cadence.current * 1.24));
     const tick = (now) => {
       const t = Math.min(1, Math.max(0, (now - start) / duration));
       // Move promptly, then ease through the last part if a packet arrives late.
