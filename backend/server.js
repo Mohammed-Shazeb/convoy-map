@@ -79,6 +79,7 @@ export function registerSocketHandlers(io) {
     let pendingOperations = 0;
     let packetWindow = Date.now();
     let packetCount = 0;
+    let motionCount = 0;
     const user = socket.data.user;
     const identityRooms = [`auth:user:${user.googleId}`, `auth:credential:${user.credentialHash}`];
     if (user.sessionId) identityRooms.push(`auth:session:${user.sessionId}`);
@@ -104,9 +105,10 @@ export function registerSocketHandlers(io) {
 
     socket.use((packet, next) => {
       const now = Date.now();
-      if (now - packetWindow >= 10000) { packetWindow = now; packetCount = 0; }
-      packetCount += 1;
-      if (packetCount > 30) {
+      if (now - packetWindow >= 10000) { packetWindow = now; packetCount = 0; motionCount = 0; }
+      // A normal trip can send 22 motion samples plus 10 durable updates per window.
+      const count = packet[0] === 'motion-sample' ? ++motionCount : ++packetCount;
+      if (count > 30) {
         const ack = packet.at(-1);
         if (typeof ack === 'function') {
           try { ack({ ok: false, error: 'RATE_LIMITED' }); } catch { socket.disconnect(true); }
