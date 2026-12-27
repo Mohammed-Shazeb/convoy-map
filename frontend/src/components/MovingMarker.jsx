@@ -28,7 +28,7 @@ export default function MovingMarker({ position, fresh, local, icon, children })
     }
     let frame;
     const duration = local ? Math.min(950, cadence.current * 1.08)
-      : Math.max(540, Math.min(1800, cadence.current * 1.24));
+      : Math.max(500, Math.min(1100, cadence.current * 1.08));
     const tick = (now) => {
       const t = Math.min(1, Math.max(0, (now - start) / duration));
       // Move promptly, then ease through the last part if a packet arrives late.

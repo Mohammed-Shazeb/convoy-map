@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Server } from 'socket.io';
@@ -39,16 +40,29 @@ function errorCode(error) {
   return typeof error?.code === 'string' && /^[A-Z_]{1,50}$/.test(error.code) ? error.code : 'OPERATION_FAILED';
 }
 
+const tickets = new Map();
 export function registerSocketHandlers(io) {
   io.use(async (socket, next) => {
     try {
       assertRealtimeReady(io);
-      const token = extractCredential(socket.handshake.headers, socket.handshake.auth?.token);
-      socket.data.user = await verifyCredential(token);
+      const ticket = socket.handshake.auth?.ticket;
+      if (ticket) {
+        const grant = tickets.get(ticket);
+        tickets.delete(ticket);
+        if (!grant || grant.expires <= Date.now() || socket.handshake.headers.origin !== grant.origin) {
+          throw operationError('UNAUTHORIZED');
+        }
+        await assertCredentialActive(grant.user);
+        socket.data.user = grant.user;
+      } else {
+        const token = extractCredential(socket.handshake.headers, socket.handshake.auth?.token);
+        socket.data.user = await verifyCredential(token);
+      }
       assertRealtimeReady(io);
       next();
     } catch (cause) {
-      const unavailable = cause?.code === 'REALTIME_UNAVAILABLE' || cause?.code === 'AUTH_UNAVAILABLE';
+      const unavailable = cause?.code === 'REALTIME_UNAVAILABLE' || cause?.code === 'AUTH_UNAVAILABLE' ||
+        socket.handshake.auth?.retry === true;
       const code = unavailable ? 'REALTIME_UNAVAILABLE' : 'UNAUTHORIZED';
       logger.warn('Socket handshake rejected', { code });
       const error = new Error(unavailable ? 'Service temporarily unavailable' : 'Unauthorized');
@@ -235,6 +249,19 @@ export function createApplication() {
   app.use(express.json({ limit: '16kb', strict: true }));
   app.use(requestLogger);
   app.use(generalApiLimiter);
+  app.post('/api/socket-ticket', async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const origin = req.headers.origin;
+    if (!allowedOrigins.has(origin)) return res.sendStatus(403);
+    try {
+      const user = await verifyCredential(extractCredential(req.headers));
+      if (tickets.size >= 2000) return res.sendStatus(503);
+      const ticket = randomBytes(32).toString('base64url');
+      tickets.set(ticket, { user, origin, expires: Date.now() + 15000 });
+      setTimeout(() => tickets.delete(ticket), 15000).unref();
+      return res.json({ ticket });
+    } catch { return res.sendStatus(401); }
+  });
   app.use('/api/auth', authRoutes);
   app.use('/api', mapRoutes);
   app.use('/api/users', userRoutes);

@@ -101,7 +101,7 @@ async function queue(observedAt = Date.now()) {
   const calls = security.eval.mock.calls.length;
   const promise = ingestLocation(user, String(trip._id), { lat: 28.6, lng: 77.2, speed: 36, heading: 180, observedAt }, io);
   promise.catch(() => {});
-  await vi.waitFor(() => expect(security.eval.mock.calls.length).toBeGreaterThan(calls));
+  await vi.waitFor(() => expect(security.eval.mock.calls.length).toBeGreaterThan(calls), { interval: 2 });
   await Promise.resolve();
   return { promise };
 }

@@ -498,7 +498,7 @@ function TripLivePage() {
   useEffect(() => {
     if (bootState !== 'ready' || ended) return undefined;
 
-    const socket = createSocket();
+    const socket = createSocket(true);
     socketRef.current = socket;
 
     const unbindConnection = bindTripConnection(socket, {
@@ -701,8 +701,7 @@ function TripLivePage() {
 
       const sample = motion[id];
       const useSample = sample && sample.membershipEpoch === locationData.membershipEpoch &&
-        sample.observedAt > (Date.parse(locationData.observedAt) || 0) &&
-        Math.abs(nowMs - sample.observedAt) < 5000;
+        sample.observedAt > (Date.parse(locationData.observedAt) || 0);
       const coords = normalizeLocation(useSample ? sample : locationData);
       memberById.set(id, {
         ...base,
@@ -710,7 +709,7 @@ function TripLivePage() {
         speed: locationData.speed ?? base.speed ?? 0,
         coords,
         color: base.color,
-        isOnline: Boolean(useSample) || isLocationFresh(locationData, nowMs),
+        isOnline: isLocationFresh(useSample ? sample : locationData, nowMs),
         lastLocationUpdate: locationData.lastLocationUpdate || null,
       });
     });
