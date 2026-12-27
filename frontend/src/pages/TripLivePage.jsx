@@ -122,7 +122,7 @@ function VehicleMarker({ member }) {
   const color = member.isOnline ? member.color : '#9ca3af';
   const icon = useMemo(() => createVehicleIcon(color, member.username), [color, member.username]);
   return (
-    <MovingMarker position={member.coords} fresh={member.isOnline} local={member.isYou} icon={icon}>
+    <MovingMarker position={member.coords} observedAt={member.observedAt} fresh={member.isOnline} local={member.isYou} icon={icon}>
       <Popup>
         <span className="trip-page__popup-name">{member.username}</span>
         {' - '}{member.vehicle?.type || 'vehicle'}
@@ -710,6 +710,7 @@ function TripLivePage() {
         coords,
         color: base.color,
         isOnline: isLocationFresh(useSample ? sample : locationData, nowMs),
+        observedAt: base.isYou ? undefined : useSample ? sample.observedAt : Date.parse(locationData.observedAt),
         lastLocationUpdate: locationData.lastLocationUpdate || null,
       });
     });

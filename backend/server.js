@@ -27,6 +27,8 @@ import { configureDns } from './utils/dns.js';
 const allowedOrigins = new Set([
   ...(process.env.NODE_ENV === 'production' ? [] : ['http://localhost:3000', 'http://localhost:5173', 'http://localhost:9080']),
   process.env.FRONTEND_URL,
+  ...(process.env.FRONTEND_URL === 'https://convoymap-live-3297.vercel.app'
+    ? ['https://convoymap-live.vercel.app'] : []),
 ].filter(Boolean));
 
 function operationError(code, status = 403) {
@@ -130,7 +132,8 @@ export function registerSocketHandlers(io) {
           try {
             await registration;
             assertRealtimeReady(io);
-            await assertCredentialActive(user);
+            // Motion checks the credential alongside the membership lookup.
+            if (event !== 'motion-sample') await assertCredentialActive(user);
             if (closed) return;
             const result = await operation(data);
             assertRealtimeReady(io);
@@ -189,6 +192,7 @@ export function registerSocketHandlers(io) {
         const [member, active] = await Promise.all([
           User.findOne({ tripId, authSub: user.googleId, telemetryEnabled: true }).maxTimeMS(1500).lean(),
           Trip.exists({ _id: tripId, status: 'active', hasStarted: true }).maxTimeMS(1500),
+          assertCredentialActive(user),
         ]);
         if (!active || !member || !socket.rooms.has('membership:' + member._id)) throw operationError('FORBIDDEN');
         guard.assertCurrent();

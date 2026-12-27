@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Marker, useMap } from 'react-leaflet';
 import { interpolatePosition } from '../utils/liveTracking.js';
 
-export default function MovingMarker({ position, fresh, local, icon, children }) {
+export default function MovingMarker({ position, observedAt, fresh, local, icon, children }) {
   const markerRef = useRef(null);
   const map = useMap();
   const previousArrival = useRef(0);
@@ -28,8 +28,10 @@ export default function MovingMarker({ position, fresh, local, icon, children })
       return undefined;
     }
     let frame;
+    // Spend less time animating an already delayed observation.
+    const age = Number.isFinite(observedAt) ? Math.max(0, Date.now() - observedAt) : 0;
     const duration = local ? Math.min(950, cadence.current * 1.04)
-      : Math.max(320, Math.min(450, cadence.current * 0.78));
+      : Math.max(100, Math.min(570, cadence.current * 1.04, 905 - age));
     const element = marker.getElement();
     const tick = (now) => {
       const t = Math.min(1, Math.max(0, (now - start) / duration));
@@ -56,6 +58,6 @@ export default function MovingMarker({ position, fresh, local, icon, children })
       reduced.removeEventListener('change', finish);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [lat, lng, fresh, local, map]);
+  }, [lat, lng, fresh, local, map, observedAt]);
   return <Marker ref={markerRef} position={initialPosition} icon={icon}>{children}</Marker>;
 }
