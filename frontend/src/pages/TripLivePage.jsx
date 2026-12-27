@@ -627,7 +627,7 @@ function TripLivePage() {
       const socket = socketRef.current;
       if (socket?.connected && socket.convoyJoined && Date.now() - lastSample.current >= 460) {
         lastSample.current = Date.now();
-        socket.volatile.emit('motion-sample', {
+        socket.emit('motion-sample', {
           tripId, lat: coords[0], lng: coords[1], speed: 0, heading: 0,
           observedAt: Math.trunc(position.timestamp),
         });

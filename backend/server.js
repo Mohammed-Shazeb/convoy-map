@@ -185,8 +185,10 @@ export function registerSocketHandlers(io) {
       if (!socket.rooms.has(tripId)) throw operationError('ROOM_NOT_JOINED');
       const fix = validateTelemetry(data);
       const now = Date.now();
-      if (now - lastSample < 350 || Math.abs(now - fix.observedAt) > 5000) return {};
-      lastSample = now;
+      // Allow two packets to arrive together after network jitter, while
+      // retaining the sustained limit of one sample per 350 ms.
+      if (now < lastSample || Math.abs(now - fix.observedAt) > 5000) return {};
+      lastSample = Math.max(now - 350, lastSample) + 350;
       const guard = beginTripOperation(io, tripId);
       try {
         const [member, active] = await Promise.all([

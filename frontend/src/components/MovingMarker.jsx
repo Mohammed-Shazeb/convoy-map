@@ -31,7 +31,7 @@ export default function MovingMarker({ position, observedAt, fresh, local, icon,
     // Spend less time animating an already delayed observation.
     const age = Number.isFinite(observedAt) ? Math.max(0, Date.now() - observedAt) : 0;
     const duration = local ? Math.min(950, cadence.current * 1.04)
-      : Math.max(100, Math.min(570, cadence.current * 1.04, 905 - age));
+      : Math.max(100, Math.min(540, cadence.current * 1.04, 835 - age));
     const element = marker.getElement();
     const tick = (now) => {
       const t = Math.min(1, Math.max(0, (now - start) / duration));
