@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Marker } from 'react-leaflet';
+import { Marker, useMap } from 'react-leaflet';
 import { interpolatePosition } from '../utils/liveTracking.js';
 
 export default function MovingMarker({ position, fresh, local, icon, children }) {
   const markerRef = useRef(null);
+  const map = useMap();
   const previousArrival = useRef(0);
   const cadence = useRef(520);
   const [initialPosition] = useState(position);
@@ -27,25 +28,34 @@ export default function MovingMarker({ position, fresh, local, icon, children })
       return undefined;
     }
     let frame;
-    const duration = local ? Math.min(950, cadence.current * 1.08)
-      : Math.max(500, Math.min(1100, cadence.current * 1.08));
+    const duration = local ? Math.min(950, cadence.current * 1.04)
+      : Math.max(320, Math.min(450, cadence.current * 0.78));
+    const element = marker.getElement();
     const tick = (now) => {
       const t = Math.min(1, Math.max(0, (now - start) / duration));
       // Move promptly, then ease through the last part if a packet arrives late.
       const progress = local ? t : t * (1.55 - 0.55 * t);
-      marker.setLatLng(interpolatePosition(from, target, progress));
+      const point = interpolatePosition(from, target, progress);
+      marker.setLatLng(point);
+      // Leaflet rounds layer positions to whole pixels. Restore the fractional
+      // part during motion so slow vehicles can move on every rendered frame.
+      if (element) {
+        const pixel = map.project(point);
+        element.style.translate = `${pixel.x - Math.round(pixel.x)}px ${pixel.y - Math.round(pixel.y)}px`;
+      }
       if (t < 1) frame = requestAnimationFrame(tick);
     };
-    const finish = () => { cancelAnimationFrame(frame); marker.setLatLng(target); };
+    const finish = () => { cancelAnimationFrame(frame); if (element) element.style.translate = ''; marker.setLatLng(target); };
     const visibility = () => { if (document.hidden) finish(); };
     frame = requestAnimationFrame(tick);
     reduced.addEventListener('change', finish);
     document.addEventListener('visibilitychange', visibility);
     return () => {
       cancelAnimationFrame(frame);
+      if (element && marker.getElement() !== element) element.style.translate = '';
       reduced.removeEventListener('change', finish);
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [lat, lng, fresh, local]);
+  }, [lat, lng, fresh, local, map]);
   return <Marker ref={markerRef} position={initialPosition} icon={icon}>{children}</Marker>;
 }
